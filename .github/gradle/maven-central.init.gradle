@@ -1,0 +1,10 @@
+// The GitHub runner received HTTP 429 from repo.maven.apache.org.
+gradle.beforeProject { project ->
+    [project.buildscript.repositories, project.repositories].each { repositories ->
+        repositories.withType(MavenArtifactRepository).configureEach { repository ->
+            if (repository.url?.host == 'repo.maven.apache.org') {
+                repository.url = uri('https://repo1.maven.org/maven2/')
+            }
+        }
+    }
+}
