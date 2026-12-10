@@ -1,0 +1,6 @@
+{
+  "name": "Poliglota Studio",
+  "description": "Estúdio de tradução multilíngue para documentos grandes (PDF, scan, Word, texto), mangás, imagens e câmera ao vivo com banco de palavras e localização por página, parágrafo e linha.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
