@@ -47,11 +47,16 @@ jobs:
           path: test-results/
           if-no-files-found: ignore
 
+      - name: Instalar SDK do Android
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '13114758'
+          packages: 'platform-tools platforms;android-36 build-tools;35.0.0 build-tools;36.0.0'
+
       - name: Empacotar Android
         run: |
           bunx --no-install cap add android
           bunx --no-install cap sync android
-          sdkmanager "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
           cd android
           echo "distributionSha256Sum=ed1a8d686605fd7c23bdf62c7fc7add1c5b23b2bbc3721e661934ef4a4911d7c" >> gradle/wrapper/gradle-wrapper.properties
           ./gradlew --no-daemon assembleDebug
