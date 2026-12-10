@@ -186,15 +186,24 @@ export function deriveLocalGlossaryFromProject(
       const coordinate = buildSegmentCoordinate(project.id, seg);
       const snippet = seg.originalText.slice(0, 120);
 
-      for (const kt of seg.keyTerms || []) {
-        const key = `${kt.sourceTerm.trim().toLowerCase()}::${project.targetLanguage}`;
+      const localBankTerms = wordBank.filter((entry) =>
+        entry.targetLanguage === project.targetLanguage &&
+        entry.occurrences.some((item) => item.projectId === project.id &&
+          item.pageNumber === page.pageNumber && item.paragraphIndex === seg.paragraphIndex)
+      );
+      const terms = [
+        ...(seg.keyTerms || []).map((term) => ({ ...term, sourceLanguage: pageSourceLang })),
+        ...localBankTerms.map((term) => ({
+          ...term, translatedTerm: term.targetTerm, uncertain: false,
+        })),
+      ];
+      for (const kt of terms) {
+        const key = JSON.stringify([normalizeTerm(kt.sourceTerm), kt.sourceLanguage, project.targetLanguage]);
         if (!kt.sourceTerm.trim()) continue;
 
         const existing = map.get(key);
         const inBank = wordBank.some(
-          (w) =>
-            w.sourceTerm.toLowerCase() === kt.sourceTerm.trim().toLowerCase() &&
-            w.targetLanguage === project.targetLanguage
+          (entry) => sameTerm(entry, { ...kt, targetLanguage: project.targetLanguage })
         );
 
         if (existing) {
@@ -211,7 +220,7 @@ export function deriveLocalGlossaryFromProject(
             id: `gl-${key}`,
             sourceTerm: kt.sourceTerm.trim(),
             targetTerm: kt.translatedTerm.trim(),
-            sourceLanguage: pageSourceLang,
+            sourceLanguage: kt.sourceLanguage,
             targetLanguage: project.targetLanguage,
             note: kt.note,
             uncertain: Boolean(kt.uncertain),
@@ -221,92 +230,6 @@ export function deriveLocalGlossaryFromProject(
           });
         }
       }
-    }
-  }
-
-  return Array.from(map.values()).sort((a, b) => {
-    if (a.uncertain !== b.uncertain) return a.uncertain ? -1 : 1;
-    return b.frequency - a.frequency;
-  });
-}
-
-export function mergeAiGlossaryTerms(
-  localItems: GlossaryTermRecord[],
-  aiTerms: Array<{
-    sourceTerm: string;
-    targetTerm: string;
-    readingOrPronunciation?: string;
-    partOfSpeech?: string;
-    note?: string;
-    uncertain: boolean;
-    segmentIds: string[];
-  }>,
-  project: TranslationProject,
-  wordBank: WordBankEntry[]
-): GlossaryTermRecord[] {
-  const map = new Map<string, GlossaryTermRecord>();
-  for (const item of localItems) {
-    map.set(`${item.sourceTerm.toLowerCase()}::${item.targetLanguage}`, { ...item });
-  }
-
-  const segmentIndex = new Map<string, { seg: TranslatedSegment; page: TranslatedPage }>();
-  for (const page of project.pages) {
-    for (const seg of page.segments) {
-      segmentIndex.set(seg.id, { seg, page });
-    }
-  }
-
-  for (const ai of aiTerms) {
-    const sourceTerm = ai.sourceTerm.trim();
-    if (!sourceTerm) continue;
-    const key = `${sourceTerm.toLowerCase()}::${project.targetLanguage}`;
-    const inBank = wordBank.some(
-      (w) =>
-        w.sourceTerm.toLowerCase() === sourceTerm.toLowerCase() &&
-        w.targetLanguage === project.targetLanguage
-    );
-
-    const coords: GlossaryTermRecord["coordinates"] = [];
-    for (const segId of ai.segmentIds || []) {
-      const hit = segmentIndex.get(segId);
-      if (hit) {
-        coords.push({
-          segmentId: segId,
-          coordinate: buildSegmentCoordinate(project.id, hit.seg),
-          snippet: hit.seg.originalText.slice(0, 120),
-        });
-      }
-    }
-
-    const existing = map.get(key);
-    if (existing) {
-      existing.readingOrPronunciation =
-        ai.readingOrPronunciation || existing.readingOrPronunciation;
-      existing.partOfSpeech = ai.partOfSpeech || existing.partOfSpeech;
-      existing.note = ai.note || existing.note;
-      existing.uncertain = existing.uncertain || ai.uncertain;
-      existing.savedInWordBank = existing.savedInWordBank || inBank;
-      for (const c of coords) {
-        if (!existing.coordinates.some((ec) => ec.segmentId === c.segmentId)) {
-          existing.coordinates.push(c);
-          existing.frequency += 1;
-        }
-      }
-    } else {
-      map.set(key, {
-        id: `gl-ai-${key}`,
-        sourceTerm,
-        targetTerm: ai.targetTerm.trim(),
-        sourceLanguage: project.confirmedSourceLanguage || project.sourceLanguage,
-        targetLanguage: project.targetLanguage,
-        readingOrPronunciation: ai.readingOrPronunciation || undefined,
-        partOfSpeech: ai.partOfSpeech || undefined,
-        note: ai.note || undefined,
-        uncertain: Boolean(ai.uncertain),
-        frequency: Math.max(1, coords.length),
-        savedInWordBank: inBank,
-        coordinates: coords,
-      });
     }
   }
 
@@ -342,5 +265,30 @@ export function searchGlossaryItems(
       (item.note && item.note.toLowerCase().includes(q)) ||
       coordText.includes(q)
     );
+  });
+}
+
+type TermIdentity = Pick<WordBankEntry, "sourceTerm" | "sourceLanguage" | "targetLanguage">;
+
+function normalizeTerm(value: string): string {
+  return value.normalize("NFC").trim().toLowerCase();
+}
+
+export function sameTerm(a: TermIdentity, b: TermIdentity): boolean {
+  return a.sourceLanguage === b.sourceLanguage && a.targetLanguage === b.targetLanguage &&
+    normalizeTerm(a.sourceTerm) === normalizeTerm(b.sourceTerm);
+}
+
+
+export function matchingTerms(text: string, sourceLanguage: string, targetLanguage: string, bank: WordBankEntry[]): WordBankEntry[] {
+  const normalized = normalizeTerm(text);
+  return bank.filter((entry) => {
+    if (entry.sourceLanguage !== sourceLanguage || entry.targetLanguage !== targetLanguage) return false;
+    const term = normalizeTerm(entry.sourceTerm);
+    if (!term) return false;
+    if (sourceLanguage === "ja" || sourceLanguage === "zh") return normalized.includes(term);
+
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?=$|[^\\p{L}\\p{N}])`, "u").test(normalized);
   });
 }

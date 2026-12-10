@@ -1,3 +1,5 @@
+import { PageRegionPicker } from "./PageRegionPicker";
+import { downloadFile } from "../lib/download";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -9,9 +11,7 @@ import {
   Edit3,
   Flag,
   Languages,
-  Loader2,
   Search,
-  Sparkles,
 } from "lucide-react";
 import {
   buildSegmentCoordinate,
@@ -20,7 +20,7 @@ import {
   flagSegmentUncertainty,
   getDisplayTranslation,
   getEffectiveReviewStatus,
-  mergeAiGlossaryTerms,
+  matchingTerms,
   searchGlossaryItems,
   updateSegmentReview,
 } from "../lib/reviewEngine";
@@ -42,9 +42,7 @@ interface TranslationReviewWorkspaceProps {
   wordBank: WordBankEntry[];
   reviewFlags: UncertaintyFlag[];
   onSelectProject: (id: string) => void;
-  onSaveProject: (project: TranslationProject) => void;
-  onSaveReviewFlag: (flag: UncertaintyFlag) => void;
-  onResolveReviewFlag: (flagId: string, resolvedTranslation?: string) => void;
+  onSaveProject: (project: TranslationProject, flags?: UncertaintyFlag[]) => Promise<boolean>;
   onSaveWordToBank: (payload: {
     sourceTerm: string;
     targetTerm: string;
@@ -55,7 +53,7 @@ interface TranslationReviewWorkspaceProps {
     note?: string;
     derivedFromReview?: boolean;
     occurrence?: WordOccurrence;
-  }) => void;
+  }) => Promise<boolean>;
   onInspectTerm: (payload: {
     term: string;
     initialTranslation?: string;
@@ -82,8 +80,6 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   reviewFlags,
   onSelectProject,
   onSaveProject,
-  onSaveReviewFlag,
-  onResolveReviewFlag,
   onSaveWordToBank,
   onInspectTerm,
   onGoToDocuments,
@@ -110,6 +106,32 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   // Inline edit state
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
+  const [draftError, setDraftError] = useState(false);
+  const [region, setRegion] = useState<{ segmentId: string; add: boolean } | null>(null);
+  const [downloadError, setDownloadError] = useState(false);
+
+  const draftKey = (segmentId: string) => `poliglota:rascunho:${activeProject?.id}:${segmentId}`;
+  const changeDraft = (segmentId: string, value: string) => {
+    setEditingText(value);
+    try {
+      localStorage.setItem(draftKey(segmentId), value);
+      setDraftError(false);
+    } catch {
+      setDraftError(true);
+    }
+  };
+
+  const openEditor = (segment: TranslatedSegment) => {
+    setEditingSegmentId(segment.id);
+    setFlaggingSegmentId(null);
+    setDraftError(false);
+    try {
+      setEditingText(localStorage.getItem(draftKey(segment.id)) ?? getDisplayTranslation(segment));
+    } catch {
+      setEditingText(getDisplayTranslation(segment));
+      setDraftError(true);
+    }
+  };
 
   // Inline uncertainty flagging form state
   const [flaggingSegmentId, setFlaggingSegmentId] = useState<string | null>(null);
@@ -123,32 +145,17 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   // Glossary state
   const [glossarySearch, setGlossarySearch] = useState("");
   const [glossaryFilter, setGlossaryFilter] = useState<"all" | "uncertain" | "saved">("all");
-  const [aiGlossaryTerms, setAiGlossaryTerms] = useState<
-    Array<{
-      sourceTerm: string;
-      targetTerm: string;
-      readingOrPronunciation?: string;
-      partOfSpeech?: string;
-      note?: string;
-      uncertain: boolean;
-      segmentIds: string[];
-    }>
-  >([]);
-  const [isGeneratingGlossary, setIsGeneratingGlossary] = useState(false);
-  const [glossaryError, setGlossaryError] = useState<string | null>(null);
-
   useEffect(() => {
     setPageFilter("all");
+    setRegion(null);
     setFocusedSegmentId(null);
     setEditingSegmentId(null);
     setFlaggingSegmentId(null);
-    setAiGlossaryTerms([]);
-    setGlossaryError(null);
     if (activeProject) {
       setSelectedLangOverride(
         activeProject.confirmedSourceLanguage ||
           activeProject.pages.find((p) => p.detectedLanguage)?.detectedLanguage?.code ||
-          "ja"
+          (activeProject.sourceLanguage === "auto" ? "" : activeProject.sourceLanguage)
       );
     }
   }, [activeProject?.id]);
@@ -159,6 +166,7 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
     const list: Array<{
       segment: TranslatedSegment;
       detectedLang?: string;
+      imageDataUrl?: string;
       langConfidence?: number;
       langConfirmed?: boolean;
     }> = [];
@@ -172,6 +180,7 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
             coordinate: buildSegmentCoordinate(activeProject.id, seg),
           },
           detectedLang: page.detectedLanguage?.code,
+          imageDataUrl: page.imageDataUrl,
           langConfidence: page.detectedLanguage?.confidence,
           langConfirmed: page.languageConfirmedByUser,
         });
@@ -256,10 +265,8 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   // Derived Glossary
   const glossaryItems = useMemo<GlossaryTermRecord[]>(() => {
     if (!activeProject) return [];
-    const local = deriveLocalGlossaryFromProject(activeProject, wordBank);
-    if (aiGlossaryTerms.length === 0) return local;
-    return mergeAiGlossaryTerms(local, aiGlossaryTerms, activeProject, wordBank);
-  }, [activeProject, wordBank, aiGlossaryTerms]);
+    return deriveLocalGlossaryFromProject(activeProject, wordBank);
+  }, [activeProject, wordBank]);
 
   const filteredGlossary = useMemo(
     () => searchGlossaryItems(glossaryItems, glossarySearch, glossaryFilter),
@@ -273,72 +280,72 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
     onSaveProject(updated);
   };
 
-  const handleSubmitFlag = (segment: TranslatedSegment) => {
+  const handleSubmitFlag = async (segment: TranslatedSegment) => {
     if (!activeProject) return;
     const { updatedProject, flag } = flagSegmentUncertainty(activeProject, segment, {
       reason: flagReason,
       flaggedTerm: flagTerm,
       note: flagNote,
     });
-    onSaveProject(updatedProject);
-    onSaveReviewFlag(flag);
+    if (!(await onSaveProject(updatedProject, [flag]))) return;
     setFlaggingSegmentId(null);
     setFlagTerm("");
     setFlagNote("");
   };
 
-  const handleApproveSegment = (segment: TranslatedSegment, editedText?: string) => {
-    if (!activeProject) return;
+  const saveSegment = async (segment: TranslatedSegment, value: string, approve: boolean) => {
+    if (!activeProject || !value.trim()) return false;
+    const flags = projectFlags.filter((flag) => flag.segmentId === segment.id && flag.status === "open");
     const updated = updateSegmentReview(activeProject, segment.id, segment.pageNumber, {
-      reviewStatus: "approved",
-      editedTranslation: editedText !== undefined ? editedText : segment.editedTranslation,
+      reviewStatus: approve ? "approved" : flags.length ? "flagged_uncertain" : "unreviewed",
+      editedTranslation: value.trim(),
     });
-    onSaveProject(updated);
+    const resolved = approve ? flags.map((flag): UncertaintyFlag => ({
+      ...flag,
+      status: "resolved",
+      resolvedAt: Date.now(),
+      resolvedTranslation: value.trim(),
+    })) : [];
+    if (!(await onSaveProject(updated, resolved))) return false;
 
-    const openFlags = projectFlags.filter((f) => f.segmentId === segment.id && f.status === "open");
-    openFlags.forEach((f) =>
-      onResolveReviewFlag(f.id, editedText !== undefined ? editedText : getDisplayTranslation(segment))
-    );
-    setEditingSegmentId(null);
-  };
-
-  const handleGenerateAiGlossary = async () => {
-    if (!activeProject || allSegments.length === 0) return;
-    setIsGeneratingGlossary(true);
-    setGlossaryError(null);
     try {
-      const payloadSegments = allSegments.map(({ segment }) => ({
-        segmentId: segment.id,
-        pageNumber: segment.pageNumber,
-        paragraphIndex: segment.paragraphIndex,
-        lineRange: segment.lineRange,
-        originalText: segment.originalText,
-        translatedText: getDisplayTranslation(segment),
-      }));
-
-      const res = await fetch("/api/translate/glossary-extract", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          segments: payloadSegments,
-          sourceLanguage: activeProject.confirmedSourceLanguage || activeProject.sourceLanguage,
-          targetLanguage: activeProject.targetLanguage,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Falha ao extrair glossário.");
-      setAiGlossaryTerms(Array.isArray(data.terms) ? data.terms : []);
-    } catch (err) {
-      setGlossaryError(err instanceof Error ? err.message : "Erro ao gerar glossário.");
-    } finally {
-      setIsGeneratingGlossary(false);
+      if (localStorage.getItem(draftKey(segment.id)) === value) localStorage.removeItem(draftKey(segment.id));
+    } catch {
+      // The translation is already committed to IndexedDB.
     }
+    setEditingSegmentId((id) => id === segment.id ? null : id);
+    return true;
   };
 
-  const handleSaveGlossaryTerm = (item: GlossaryTermRecord) => {
+  const handleApproveSegment = (segment: TranslatedSegment, value = getDisplayTranslation(segment)) =>
+    saveSegment(segment, value, true);
+
+  const handleSaveRegion = async (segment: TranslatedSegment, box2d: NonNullable<TranslatedSegment["box2d"]>) => {
+    if (!activeProject || !region) return;
+
+    const pages = activeProject.pages.map((page) => {
+      if (page.pageNumber !== segment.pageNumber) return page;
+      const paragraphIndex = Math.max(...page.segments.map((item) => item.paragraphIndex)) + 1;
+      const part: TranslatedSegment = region.add
+        ? { id: crypto.randomUUID(), pageNumber: page.pageNumber, paragraphIndex,
+            lineRange: String(paragraphIndex), originalText: "", translatedText: "", keyTerms: [], box2d }
+        : { ...segment, box2d };
+      part.coordinate = buildSegmentCoordinate(activeProject.id, part);
+
+      return {
+        ...page,
+        segments: region.add
+          ? [...page.segments, part]
+          : page.segments.map((item) => item.id === part.id ? part : item),
+      };
+    });
+    if (await onSaveProject({ ...activeProject, pages, updatedAt: Date.now() })) setRegion(null);
+  };
+
+  const handleSaveGlossaryTerm = async (item: GlossaryTermRecord) => {
     if (!activeProject) return;
     const firstCoord = item.coordinates[0];
-    onSaveWordToBank({
+    return onSaveWordToBank({
       sourceTerm: item.sourceTerm,
       targetTerm: item.targetTerm,
       sourceLanguage: item.sourceLanguage,
@@ -360,16 +367,15 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
     });
   };
 
-  const handleSaveAllGlossaryToBank = () => {
+  const handleSaveAllGlossaryToBank = async () => {
     for (const item of filteredGlossary) {
-      if (!item.savedInWordBank) {
-        handleSaveGlossaryTerm(item);
-      }
+      if (!item.savedInWordBank && !(await handleSaveGlossaryTerm(item))) return;
     }
   };
 
-  const handleExportGlossary = (format: "csv" | "json") => {
+  const handleExportGlossary = async (format: "csv" | "json") => {
     if (!activeProject || filteredGlossary.length === 0) return;
+    setDownloadError(false);
     let content = "";
     let mime = "text/plain;charset=utf-8";
 
@@ -412,12 +418,11 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
     }
 
     const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${activeProject.title}-glossario.${format}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      await downloadFile(blob, `${activeProject.title}-glossario.${format}`);
+    } catch {
+      setDownloadError(true);
+    }
   };
 
   if (!activeProject) {
@@ -659,7 +664,7 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredSegments.map(({ segment, detectedLang }) => {
+              {filteredSegments.map(({ segment, detectedLang, imageDataUrl }) => {
                 const coord = segment.coordinate || buildSegmentCoordinate(activeProject.id, segment);
                 const status = getEffectiveReviewStatus(segment);
                 const displayTranslation = getDisplayTranslation(segment);
@@ -667,6 +672,8 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                   (f) => f.segmentId === segment.id && f.status === "open"
                 );
                 const isFocused = focusedSegmentId === segment.id;
+                const sourceLanguage = detectedLang || activeProject.confirmedSourceLanguage || activeProject.sourceLanguage;
+                const terms = matchingTerms(segment.originalText, sourceLanguage, activeProject.targetLanguage, wordBank);
 
                 return (
                   <div
@@ -707,15 +714,11 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => {
-                            setEditingSegmentId(segment.id);
-                            setEditingText(displayTranslation);
-                            setFlaggingSegmentId(null);
-                          }}
+                          onClick={() => openEditor(segment)}
                           className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                         >
                           <Edit3 className="h-3.5 w-3.5" />
-                          <span>Editar</span>
+                          <span>{displayTranslation ? "Editar" : "Inserir tradução"}</span>
                         </button>
 
                         <button
@@ -732,7 +735,7 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                           <span>Sinalizar dúvida</span>
                         </button>
 
-                        {status !== "approved" && (
+                        {status !== "approved" && displayTranslation.trim() && (
                           <button
                             type="button"
                             onClick={() => handleApproveSegment(segment)}
@@ -751,9 +754,43 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                         <div className="text-[11px] font-medium text-slate-400">
                           Original ({getLanguageLabel(detectedLang || activeProject.sourceLanguage)})
                         </div>
-                        <p className="text-sm leading-relaxed text-slate-600">
-                          {segment.originalText}
-                        </p>
+                        {imageDataUrl && region?.segmentId === segment.id ? (
+                          <PageRegionPicker
+                            image={imageDataUrl}
+                            pageNumber={segment.pageNumber}
+                            onApply={(box) => handleSaveRegion(segment, box)}
+                            onClose={() => setRegion(null)}
+                          />
+                        ) : imageDataUrl ? (
+                          <>
+                            <div className="relative">
+                              <img src={imageDataUrl} alt={`Página ${segment.pageNumber}`} className="w-full rounded-lg" />
+                              {segment.box2d && (
+                                <span
+                                  className="pointer-events-none absolute border-2 border-indigo-600 bg-indigo-300/20"
+                                  style={{
+                                    top: `${segment.box2d[0] / 10}%`, left: `${segment.box2d[1] / 10}%`,
+                                    height: `${(segment.box2d[2] - segment.box2d[0]) / 10}%`,
+                                    width: `${(segment.box2d[3] - segment.box2d[1]) / 10}%`,
+                                  }}
+                                />
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-3 text-xs font-medium text-indigo-700">
+                              <button type="button" onClick={() => setRegion({ segmentId: segment.id, add: false })}>
+                                {segment.box2d ? "Ajustar região" : "Marcar região"}
+                              </button>
+                              {segment.paragraphIndex === 1 && (
+                                <button type="button" onClick={() => setRegion({ segmentId: segment.id, add: true })}>
+                                  Adicionar região
+                                </button>
+                              )}
+                            </div>
+                            {segment.originalText && <p className="text-sm">{segment.originalText}</p>}
+                          </>
+                        ) : (
+                          <p className="text-sm leading-relaxed text-slate-600">{segment.originalText}</p>
+                        )}
                       </div>
 
                       <div className="space-y-1">
@@ -766,14 +803,50 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                             <textarea
                               rows={3}
                               value={editingText}
-                              onChange={(e) => setEditingText(e.target.value)}
+                              aria-label="Tradução do trecho"
+                              onChange={(e) => changeDraft(segment.id, e.target.value)}
+                              onKeyDown={async (e) => {
+                                if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey)) return;
+                                e.preventDefault();
+                                const index = filteredSegments.findIndex((item) => item.segment.id === segment.id);
+                                const next = filteredSegments[index + 1]?.segment;
+                                if (await saveSegment(segment, editingText, false) && next) openEditor(next);
+                              }}
                               className="w-full rounded-lg border border-indigo-500 px-3 py-2 text-sm leading-relaxed text-slate-900 focus:outline-none"
                               autoFocus
                             />
-                            <div className="flex items-center gap-2">
+                            {terms.length > 0 && (
+                              <div className="flex flex-wrap gap-2">
+                                {terms.map((term) => (
+                                  <button
+                                    key={term.id}
+                                    type="button"
+                                    onClick={() => changeDraft(segment.id, `${editingText.trimEnd()}${editingText.trim() ? " " : ""}${term.targetTerm}`)}
+                                    className="rounded border border-indigo-200 px-2 py-1 text-xs text-indigo-800"
+                                  >
+                                    {term.sourceTerm} → {term.targetTerm}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {draftError && (
+                              <p role="alert" className="text-xs text-red-800">
+                                O rascunho automático falhou. Salve a tradução antes de sair.
+                              </p>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => handleApproveSegment(segment, editingText)}
+                                disabled={!editingText.trim()}
+                                onClick={() => saveSegment(segment, editingText, false)}
+                                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 disabled:opacity-50"
+                              >
+                                Salvar rascunho
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!editingText.trim()}
+                                onClick={() => handleApproveSegment(segment, editingText.trim())}
                                 className="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
                               >
                                 Salvar e aprovar
@@ -783,13 +856,13 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                                 onClick={() => setEditingSegmentId(null)}
                                 className="rounded-md border border-slate-200 px-3 py-1.5 text-xs text-slate-600"
                               >
-                                Cancelar
+                                Fechar editor
                               </button>
                             </div>
                           </div>
                         ) : (
                           <p className="text-sm font-medium leading-relaxed text-slate-900">
-                            {displayTranslation}
+                            {displayTranslation || "Tradução pendente"}
                           </p>
                         )}
                       </div>
@@ -962,24 +1035,6 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                disabled={isGeneratingGlossary}
-                onClick={handleGenerateAiGlossary}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
-              >
-                {isGeneratingGlossary ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {isGeneratingGlossary
-                    ? "Gerando glossário..."
-                    : "Gerar glossário completo com IA"}
-                </span>
-              </button>
-
-              <button
-                type="button"
                 disabled={filteredGlossary.length === 0}
                 onClick={handleSaveAllGlossaryToBank}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
@@ -1009,19 +1064,12 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
             </div>
           </div>
 
-          {glossaryError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
-              {glossaryError}
-            </div>
-          )}
+          {downloadError && <p role="alert" className="text-sm text-red-800">Falha ao exportar o glossário.</p>}
 
           {filteredGlossary.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center space-y-2">
               <p className="text-sm font-medium text-slate-900">
                 Nenhum termo encontrado para este filtro
-              </p>
-              <p className="text-xs text-slate-500">
-                Clique em &quot;Gerar glossário completo com IA&quot; para minerar todo o vocabulário relevante do conteúdo traduzido.
               </p>
             </div>
           ) : (

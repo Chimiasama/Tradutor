@@ -1,3 +1,4 @@
+import { downloadFile } from "./download";
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { jsPDF } from "jspdf";
 import JSZip from "jszip";
@@ -11,15 +12,6 @@ function sanitizeFilename(name: string): string {
     .replace(/[<>:"/\\|?*]+/g, "-")
     .replace(/\s+/g, "_")
     .slice(0, 80);
-}
-
-function triggerBlobDownload(blob: Blob, fileName: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function dataUrlToUint8Array(dataUrl: string): Uint8Array {
@@ -257,7 +249,28 @@ export async function exportTranslatedDocx(project: TranslationProject): Promise
   });
 
   const blob = await Packer.toBlob(doc);
-  triggerBlobDownload(blob, `${sanitizeFilename(project.title)}-traduzido.docx`);
+  await downloadFile(blob, `${sanitizeFilename(project.title)}-traduzido.docx`);
+}
+
+function appendSearchablePage(pdf: jsPDF, page: TranslatedPage): void {
+  let y = 60;
+  pdf.setFontSize(16);
+  pdf.text(`Página ${page.pageNumber}`, 42, y);
+  pdf.setFontSize(12);
+  y += 30;
+
+  for (const segment of page.segments) {
+    const lines = pdf.splitTextToSize(getDisplayTranslation(segment), pdf.internal.pageSize.getWidth() - 84) as string[];
+    for (const line of lines) {
+      if (y > pdf.internal.pageSize.getHeight() - 48) {
+        pdf.addPage("a4", "portrait");
+        y = 60;
+      }
+      pdf.text(line, 42, y);
+      y += 17;
+    }
+    y += 12;
+  }
 }
 
 export async function exportTranslatedPdf(
@@ -276,9 +289,18 @@ export async function exportTranslatedPdf(
     const page = donePages[i];
     onProgress?.(i + 1, donePages.length);
 
+    const searchable = !page.segments.some((segment) => segment.box2d) &&
+      page.segments.every((segment) => /^[\x09\x0A\x0D\x20-\x7E\xA0-\xFF]*$/.test(getDisplayTranslation(segment)));
+    if (searchable) {
+      if (pdf) pdf.addPage("a4", "portrait");
+      else pdf = new jsPDF({ unit: "pt", format: "a4", compress: true });
+      appendSearchablePage(pdf, page);
+      continue;
+    }
+
     let sheetDataUrls: string[] = [];
 
-    if (page.extractionMode === "ocr_vision" || page.imageDataUrl) {
+    if (page.segments.some((segment) => segment.box2d)) {
       const rawUrl = await getRawPageVisualDataUrl(page, source);
       if (rawUrl) {
         const composited = await renderTranslatedImageOverlay(
@@ -331,7 +353,7 @@ export async function exportTranslatedPdf(
   }
 
   const blob = pdf.output("blob");
-  triggerBlobDownload(blob, `${sanitizeFilename(project.title)}-traduzido.pdf`);
+  await downloadFile(blob, `${sanitizeFilename(project.title)}-traduzido.pdf`);
 }
 
 export async function exportTranslatedImagesZip(
@@ -366,7 +388,9 @@ export async function exportTranslatedImagesZip(
       textSummary += `${getDisplayTranslation(seg)}\n\n`;
     }
 
-    const rawUrl = await getRawPageVisualDataUrl(page, source);
+    const rawUrl = page.segments.some((segment) => segment.box2d)
+      ? await getRawPageVisualDataUrl(page, source)
+      : undefined;
     if (rawUrl) {
       const mime = useJpegForLarge ? "image/jpeg" : "image/png";
       const ext = useJpegForLarge ? "jpg" : "png";
@@ -389,22 +413,5 @@ export async function exportTranslatedImagesZip(
   folder.file("traducao-completa.txt", textSummary);
 
   const zipBlob = await zip.generateAsync({ type: "blob" });
-  triggerBlobDownload(zipBlob, `${folderName}.zip`);
-}
-
-export async function exportCapturedPhotosZip(
-  photos: Array<{ id: string; title: string; translatedDataUrl: string }>
-): Promise<void> {
-  if (photos.length === 0) return;
-  const zip = new JSZip();
-  const folder = zip.folder("fotos_traduzidas");
-  if (!folder) return;
-
-  photos.forEach((photo, idx) => {
-    const num = String(idx + 1).padStart(3, "0");
-    folder.file(`foto-${num}-traduzida.png`, dataUrlToUint8Array(photo.translatedDataUrl));
-  });
-
-  const blob = await zip.generateAsync({ type: "blob" });
-  triggerBlobDownload(blob, "fotos_traduzidas.zip");
+  await downloadFile(zipBlob, `${folderName}.zip`);
 }

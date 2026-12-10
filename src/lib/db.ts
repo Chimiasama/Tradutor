@@ -6,24 +6,24 @@ import type {
 
 const DB_NAME = "poliglota-studio-db";
 const DB_VERSION = 2;
-const PROJECTS_STORE = "projects";
-const WORD_BANK_STORE = "wordBank";
-const REVIEW_FLAGS_STORE = "reviewFlags";
+const PROJECTS = "projects";
+const WORD_BANK = "wordBank";
+const FLAGS = "reviewFlags";
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains(PROJECTS_STORE)) {
-        db.createObjectStore(PROJECTS_STORE, { keyPath: "id" });
+      if (!db.objectStoreNames.contains(PROJECTS)) {
+        db.createObjectStore(PROJECTS, { keyPath: "id" });
       }
-      if (!db.objectStoreNames.contains(WORD_BANK_STORE)) {
-        db.createObjectStore(WORD_BANK_STORE, { keyPath: "id" });
+      if (!db.objectStoreNames.contains(WORD_BANK)) {
+        db.createObjectStore(WORD_BANK, { keyPath: "id" });
       }
-      if (!db.objectStoreNames.contains(REVIEW_FLAGS_STORE)) {
-        const flagStore = db.createObjectStore(REVIEW_FLAGS_STORE, { keyPath: "id" });
-        flagStore.createIndex("by_project", "projectId", { unique: false });
+      if (!db.objectStoreNames.contains(FLAGS)) {
+        const store = db.createObjectStore(FLAGS, { keyPath: "id" });
+        store.createIndex("by_project", "projectId", { unique: false });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -31,131 +31,91 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
-export async function getAllProjects(): Promise<TranslationProject[]> {
+async function transact<T>(
+  stores: string | string[],
+  mode: IDBTransactionMode,
+  execute: (tx: IDBTransaction) => T
+): Promise<T> {
+  const db = await openDatabase();
   try {
-    const db = await openDatabase();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(PROJECTS_STORE, "readonly");
-      const store = tx.objectStore(PROJECTS_STORE);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const list = (req.result as TranslationProject[]) || [];
-        resolve(list.sort((a, b) => b.updatedAt - a.updatedAt));
-      };
-      req.onerror = () => reject(req.error);
+    return await new Promise<T>((resolve, reject) => {
+      const tx = db.transaction(stores, mode);
+      tx.onabort = () => reject(tx.error ?? new Error("A gravação foi interrompida."));
+      try {
+        const result = execute(tx);
+        tx.oncomplete = () => resolve(result);
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
     });
-  } catch {
-    return [];
+  } finally {
+    db.close();
   }
+}
+
+async function readAll<T>(store: string): Promise<T[]> {
+  const request = await transact(store, "readonly", (tx) => tx.objectStore(store).getAll());
+  return request.result;
+}
+
+export async function getAllProjects(): Promise<TranslationProject[]> {
+  return (await readAll<TranslationProject>(PROJECTS)).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function saveProject(project: TranslationProject): Promise<void> {
-  try {
-    const db = await openDatabase();
-    // Avoid bloating IndexedDB with large data URLs for huge multi-hundred-page PDFs
-    const sanitized: TranslationProject =
-      project.totalPages > 15
-        ? {
-            ...project,
-            pages: project.pages.map((p) => ({
-              ...p,
-              imageDataUrl: undefined,
-            })),
-          }
-        : project;
+  await transact(PROJECTS, "readwrite", (tx) => tx.objectStore(PROJECTS).put(project));
+}
 
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(PROJECTS_STORE, "readwrite");
-      tx.objectStore(PROJECTS_STORE).put(sanitized);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Ignore storage quota warnings without crashing active translation
-  }
+export async function saveProjectAndReviewFlags(
+  project: TranslationProject,
+  flags: UncertaintyFlag[]
+): Promise<void> {
+  await transact([PROJECTS, FLAGS], "readwrite", (tx) => {
+    tx.objectStore(PROJECTS).put(project);
+    for (const flag of flags) tx.objectStore(FLAGS).put(flag);
+  });
 }
 
 export async function deleteProjectById(id: string): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(PROJECTS_STORE, "readwrite");
-    tx.objectStore(PROJECTS_STORE).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+  await transact([PROJECTS, FLAGS], "readwrite", (tx) => {
+    tx.objectStore(PROJECTS).delete(id);
+    const request = tx.objectStore(FLAGS).index("by_project").openCursor(id);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (cursor) {
+        cursor.delete();
+        cursor.continue();
+      }
+    };
   });
 }
 
 export async function getAllWordBankEntries(): Promise<WordBankEntry[]> {
-  try {
-    const db = await openDatabase();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(WORD_BANK_STORE, "readonly");
-      const req = tx.objectStore(WORD_BANK_STORE).getAll();
-      req.onsuccess = () => {
-        const list = (req.result as WordBankEntry[]) || [];
-        resolve(list.sort((a, b) => b.createdAt - a.createdAt));
-      };
-      req.onerror = () => reject(req.error);
-    });
-  } catch {
-    return [];
-  }
+  return (await readAll<WordBankEntry>(WORD_BANK)).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export async function saveWordBankEntry(entry: WordBankEntry): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(WORD_BANK_STORE, "readwrite");
-    tx.objectStore(WORD_BANK_STORE).put(entry);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await transact(WORD_BANK, "readwrite", (tx) => tx.objectStore(WORD_BANK).put(entry));
 }
 
 export async function deleteWordBankEntry(id: string): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(WORD_BANK_STORE, "readwrite");
-    tx.objectStore(WORD_BANK_STORE).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await transact(WORD_BANK, "readwrite", (tx) => tx.objectStore(WORD_BANK).delete(id));
 }
 
 export async function getAllReviewFlags(): Promise<UncertaintyFlag[]> {
-  try {
-    const db = await openDatabase();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(REVIEW_FLAGS_STORE, "readonly");
-      const req = tx.objectStore(REVIEW_FLAGS_STORE).getAll();
-      req.onsuccess = () => {
-        const list = (req.result as UncertaintyFlag[]) || [];
-        resolve(list.sort((a, b) => b.createdAt - a.createdAt));
-      };
-      req.onerror = () => reject(req.error);
-    });
-  } catch {
-    return [];
-  }
+  return (await readAll<UncertaintyFlag>(FLAGS)).sort((a, b) => b.createdAt - a.createdAt);
 }
 
-export async function saveReviewFlag(flag: UncertaintyFlag): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(REVIEW_FLAGS_STORE, "readwrite");
-    tx.objectStore(REVIEW_FLAGS_STORE).put(flag);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+export async function restoreLibrary(data: {
+  projects: TranslationProject[];
+  wordBank: WordBankEntry[];
+  reviewFlags: UncertaintyFlag[];
+}): Promise<void> {
+  await transact([PROJECTS, WORD_BANK, FLAGS], "readwrite", (tx) => {
+    // add() aborts the entire restore on duplicate IDs, preserving existing work.
+    for (const project of data.projects) tx.objectStore(PROJECTS).add(project);
+    for (const entry of data.wordBank) tx.objectStore(WORD_BANK).add(entry);
+    for (const flag of data.reviewFlags) tx.objectStore(FLAGS).add(flag);
   });
 }
-
-export async function deleteReviewFlag(id: string): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(REVIEW_FLAGS_STORE, "readwrite");
-    tx.objectStore(REVIEW_FLAGS_STORE).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-

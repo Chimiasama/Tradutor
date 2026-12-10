@@ -1,3 +1,4 @@
+import { downloadFile } from "../lib/download";
 import React, { useMemo, useState } from "react";
 import { ArrowUpRight, Download, Plus, Search, Trash2 } from "lucide-react";
 import {
@@ -14,9 +15,9 @@ interface WordBankViewProps {
     sourceLanguage: string;
     targetLanguage: string;
     note?: string;
-  }) => void;
-  onUpdateEntry: (id: string, targetTerm: string) => void;
-  onDeleteEntry: (id: string) => void;
+  }) => Promise<boolean>;
+  onUpdateEntry: (id: string, targetTerm: string) => Promise<boolean>;
+  onDeleteEntry: (id: string) => Promise<boolean>;
   onJumpToLocation: (projectId: string, pageNumber: number, paragraphIndex: number) => void;
 }
 
@@ -53,7 +54,9 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
     });
   }, [entries, search, langFilter]);
 
-  const handleExportCsv = () => {
+  const [exportError, setExportError] = useState(false);
+  const handleExportCsv = async () => {
+    setExportError(false);
     const header = ["Termo Original", "Tradução Confirmada", "Origem", "Destino", "Leitura", "Localizações", "Nota"];
     const rows = filtered.map((e) => {
       const locs = e.occurrences
@@ -73,24 +76,24 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
     });
     const csv = [header.join(","), ...rows].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "banco-de-palavras.csv";
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      await downloadFile(blob, "banco-de-palavras.csv");
+    } catch {
+      setExportError(true);
+    }
   };
 
-  const handleCreate = (e: React.FormEvent) => {
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSource.trim() || !newTarget.trim()) return;
-    onAddManualEntry({
+    const saved = await onAddManualEntry({
       sourceTerm: newSource.trim(),
       targetTerm: newTarget.trim(),
       sourceLanguage: newSourceLang,
       targetLanguage: newTargetLang,
       note: newNote.trim() || undefined,
     });
+    if (!saved) return;
     setNewSource("");
     setNewTarget("");
     setNewNote("");
@@ -127,6 +130,8 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
           </button>
         </div>
       </div>
+
+      {exportError && <p role="alert" className="text-sm text-red-800">Falha ao exportar o Banco de Palavras.</p>}
 
       {showAddForm && (
         <form
@@ -250,7 +255,7 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
         <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center">
           <p className="text-base font-medium text-slate-900">Nenhum termo no Banco de Palavras ainda</p>
           <p className="mt-1.5 text-sm text-slate-500 max-w-md mx-auto">
-            Clique em qualquer palavra ou termo sinalizado durante a tradução de documentos, mangás ou câmera para confirmar sua tradução e gravar sua página, parágrafo e linha exata.
+            Clique em qualquer palavra ou termo sinalizado durante a tradução de documentos ou mangás para confirmar sua tradução e gravar sua página, parágrafo e linha exata.
           </p>
         </div>
       ) : (
@@ -289,11 +294,10 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
                         />
                         <button
                           type="button"
-                          onClick={() => {
-                            if (editingValue.trim()) {
-                              onUpdateEntry(entry.id, editingValue.trim());
+                          onClick={async () => {
+                            if (editingValue.trim() && await onUpdateEntry(entry.id, editingValue.trim())) {
+                              setEditingId(null);
                             }
-                            setEditingId(null);
                           }}
                           className="rounded bg-indigo-600 px-2 py-1 text-xs font-medium text-white"
                         >

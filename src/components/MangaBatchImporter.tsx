@@ -54,15 +54,6 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
     }
   }, []);
 
-  // Revoke any dangling preview URLs on unmount
-  const pagesRef = useRef(pages);
-  pagesRef.current = pages;
-  useEffect(() => {
-    return () => {
-      pagesRef.current.forEach((p) => URL.revokeObjectURL(p.previewUrl));
-    };
-  }, []);
-
   const totalSize = useMemo(
     () => pages.reduce((sum, p) => sum + p.file.size, 0),
     [pages]
@@ -210,7 +201,7 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
           Arraste múltiplas imagens de páginas aqui ou adicione abaixo
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          Todas as imagens selecionadas serão agrupadas em uma única tarefa sequencial com continuidade de diálogo entre páginas.
+          As imagens serão importadas na ordem mostrada abaixo.
         </p>
 
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
@@ -276,7 +267,7 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={handleSortNaturally}

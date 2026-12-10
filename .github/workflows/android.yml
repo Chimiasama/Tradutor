@@ -1,0 +1,73 @@
+name: Testar e gerar APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Instalar dependências e verificar tipos
+        run: |
+          bun install --frozen-lockfile
+          bun run lint
+          bun audit --prod --audit-level high
+
+      - name: Compilar
+        run: bun run build
+
+      - name: Testar fluxos em Chromium
+        run: |
+          bunx --no-install playwright install --with-deps chromium
+          bun run test:e2e
+
+      - name: Enviar diagnóstico dos testes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostico-playwright
+          path: test-results/
+          if-no-files-found: ignore
+
+      - name: Empacotar Android
+        run: |
+          bunx --no-install cap add android
+          bunx --no-install cap sync android
+          sdkmanager "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
+          cd android
+          echo "distributionSha256Sum=ed1a8d686605fd7c23bdf62c7fc7add1c5b23b2bbc3721e661934ef4a4911d7c" >> gradle/wrapper/gradle-wrapper.properties
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Validar assinatura e identificador do APK
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/apk-info.txt"
+          grep -F "package: name='com.chimiasama.tradutor'" "$RUNNER_TEMP/apk-info.txt"
+          unzip -l "$apk" | grep -F 'assets/public/index.html'
+
+      - name: Disponibilizar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: poliglota-studio-android
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

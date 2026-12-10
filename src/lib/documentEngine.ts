@@ -220,8 +220,6 @@ export function loadRawTextAsDocumentSource(rawText: string, customTitle?: strin
 export interface ExtractedPagePayload {
   mode: "text" | "ocr_vision";
   paragraphs?: ParagraphChunk[];
-  imageBase64?: string;
-  mimeType?: string;
   previewDataUrl?: string;
 }
 
@@ -261,7 +259,7 @@ export async function fileToOptimizedJpegDataUrl(file: File, maxDimension = 1800
 export async function extractSinglePagePayload(
   source: LoadedDocumentSource,
   pageNumber: number,
-  forceScanOcr: boolean
+  treatPdfAsImages: boolean
 ): Promise<ExtractedPagePayload> {
   if (source.kind === "manga_image" && source.imageFiles) {
     const file = source.imageFiles[pageNumber - 1];
@@ -269,8 +267,6 @@ export async function extractSinglePagePayload(
     const dataUrl = await fileToOptimizedJpegDataUrl(file, 1800, 0.88);
     return {
       mode: "ocr_vision",
-      imageBase64: dataUrl,
-      mimeType: "image/jpeg",
       previewDataUrl: dataUrl,
     };
   }
@@ -287,7 +283,7 @@ export async function extractSinglePagePayload(
   if (source.pdfDoc) {
     const page = await source.pdfDoc.getPage(pageNumber);
     try {
-      if (!forceScanOcr) {
+      if (!treatPdfAsImages) {
         const textContent = await page.getTextContent();
         const items = textContent.items as Array<{
           str: string;
@@ -319,7 +315,7 @@ export async function extractSinglePagePayload(
         if (currentLine.trim()) lines.push(currentLine.trim());
 
         const meaningfulChars = lines.join("").replace(/\s+/g, "").length;
-        if (meaningfulChars >= 35) {
+        if (meaningfulChars > 0) {
           // Group lines into logical paragraphs (every 4-6 lines or on short sentence endings)
           const paragraphs: ParagraphChunk[] = [];
           let buffer: string[] = [];
@@ -350,7 +346,7 @@ export async function extractSinglePagePayload(
         }
       }
 
-      // Scanned PDF page (or user forced OCR): render only this single page and release memory right after
+      // Scanned PDF page (or user selected image mode): render only this single page and release memory right after
       const baseViewport = page.getViewport({ scale: 1 });
       const targetScale = Math.min(2.0, Math.max(1.2, 1500 / Math.max(baseViewport.width, baseViewport.height)));
       const viewport = page.getViewport({ scale: targetScale });
@@ -359,7 +355,7 @@ export async function extractSinglePagePayload(
       canvas.width = Math.round(viewport.width);
       canvas.height = Math.round(viewport.height);
       const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Não foi possível criar canvas para OCR da página.");
+      if (!ctx) throw new Error("Não foi possível criar canvas para visualizar a página.");
 
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -376,8 +372,6 @@ export async function extractSinglePagePayload(
 
       return {
         mode: "ocr_vision",
-        imageBase64: dataUrl,
-        mimeType: "image/jpeg",
         previewDataUrl: dataUrl,
       };
     } finally {

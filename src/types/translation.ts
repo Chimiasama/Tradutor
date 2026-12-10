@@ -18,23 +18,17 @@ export const TARGET_LANGUAGES: LanguageOption[] = [
 ];
 
 export const SOURCE_LANGUAGE_OPTIONS: Array<{ code: LanguageCode; label: string; nativeName: string }> = [
-  { code: "auto", label: "Detectar automaticamente", nativeName: "Auto" },
+  { code: "auto", label: "Não informado", nativeName: "Auto" },
   ...TARGET_LANGUAGES.map((l) => ({ code: l.code, label: l.label, nativeName: l.nativeName })),
 ];
 
 export function getLanguageLabel(code: string): string {
-  if (code === "auto") return "Automático";
+  if (code === "auto") return "Não informado";
   const found = TARGET_LANGUAGES.find((l) => l.code === code);
   return found ? `${found.label} (${found.nativeName})` : code.toUpperCase();
 }
 
 export type CadenceMode = "conservative" | "balanced" | "fast";
-
-export const CADENCE_DELAY_MS: Record<CadenceMode, number> = {
-  conservative: 1400,
-  balanced: 650,
-  fast: 150,
-};
 
 export type DocumentKind = "pdf_auto" | "pdf_scan" | "docx" | "text" | "manga_image";
 
@@ -190,13 +184,4 @@ export interface GlossaryTermRecord {
     coordinate: SourceCoordinate;
     snippet: string;
   }>;
-}
-
-export interface TermLookupResult {
-  detectedSourceCode: string;
-  primaryTranslation: string;
-  alternatives: string[];
-  readingOrPronunciation: string;
-  partOfSpeech: string;
-  explanation: string;
 }

@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { BookMarked, Check, Loader2, X } from "lucide-react";
-import { getLanguageLabel, type TermLookupResult, type WordOccurrence } from "../types/translation";
+import React, { useState } from "react";
+import { BookMarked, Check, X } from "lucide-react";
+import { getLanguageLabel, type WordOccurrence } from "../types/translation";
 
 interface TermInspectorPanelProps {
   term: string;
@@ -18,7 +18,7 @@ interface TermInspectorPanelProps {
     partOfSpeech?: string;
     note?: string;
     occurrence: WordOccurrence;
-  }) => void;
+  }) => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -35,65 +35,18 @@ export const TermInspectorPanel: React.FC<TermInspectorPanelProps> = ({
   const [sourceTerm, setSourceTerm] = useState(term);
   const [targetTerm, setTargetTerm] = useState(initialTranslation);
   const [note, setNote] = useState("");
-  const [lookup, setLookup] = useState<TermLookupResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    setSourceTerm(term);
-    setTargetTerm(initialTranslation);
-    setLookup(null);
-    setError(null);
-
-    async function fetchAlternatives() {
-      setLoading(true);
-      try {
-        const res = await fetch("/api/translate/term", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            term,
-            contextSentence,
-            sourceLanguage,
-            targetLanguage,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Erro ao consultar termo.");
-        if (!active) return;
-        setLookup(data as TermLookupResult);
-        if (!initialTranslation && data.primaryTranslation) {
-          setTargetTerm(data.primaryTranslation);
-        }
-      } catch (err) {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : "Não foi possível consultar alternativas.");
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-
-    fetchAlternatives();
-    return () => {
-      active = false;
-    };
-  }, [term, initialTranslation, contextSentence, sourceLanguage, targetLanguage]);
-
-  const handleConfirm = (e: React.FormEvent) => {
+  const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!sourceTerm.trim() || !targetTerm.trim()) return;
-    onSaveWord({
+    const saved = await onSaveWord({
       sourceTerm: sourceTerm.trim(),
       targetTerm: targetTerm.trim(),
-      sourceLanguage: lookup?.detectedSourceCode || sourceLanguage,
+      sourceLanguage: sourceLanguage,
       targetLanguage,
-      readingOrPronunciation: lookup?.readingOrPronunciation || undefined,
-      partOfSpeech: lookup?.partOfSpeech || undefined,
-      note: note.trim() || lookup?.explanation || undefined,
+      note: note.trim() || undefined,
       occurrence,
     });
-    onClose();
+    if (saved) onClose();
   };
 
   return (
@@ -132,7 +85,7 @@ export const TermInspectorPanel: React.FC<TermInspectorPanelProps> = ({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-700">
-                Termo original ({getLanguageLabel(lookup?.detectedSourceCode || sourceLanguage)})
+                Termo original ({getLanguageLabel(sourceLanguage)})
               </label>
               <input
                 type="text"
@@ -157,63 +110,6 @@ export const TermInspectorPanel: React.FC<TermInspectorPanelProps> = ({
               />
             </div>
           </div>
-
-          {loading && (
-            <div className="flex items-center gap-2 py-2 text-xs text-slate-500">
-              <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
-              <span>Consultando variações de tradução e leitura...</span>
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-              {error}
-            </div>
-          )}
-
-          {lookup && (
-            <div className="space-y-2.5 border-t border-slate-100 pt-3">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                {lookup.partOfSpeech && <span>{lookup.partOfSpeech}</span>}
-                {lookup.readingOrPronunciation && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono text-slate-700">{lookup.readingOrPronunciation}</span>
-                  </>
-                )}
-              </div>
-
-              {lookup.explanation && (
-                <p className="text-xs leading-relaxed text-slate-600">{lookup.explanation}</p>
-              )}
-
-              {lookup.alternatives && lookup.alternatives.length > 0 && (
-                <div>
-                  <span className="mb-1.5 block text-xs font-medium text-slate-600">
-                    Opções alternativas (clique para aplicar):
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {[lookup.primaryTranslation, ...lookup.alternatives]
-                      .filter((v, i, arr) => v && arr.indexOf(v) === i)
-                      .map((alt) => (
-                        <button
-                          key={alt}
-                          type="button"
-                          onClick={() => setTargetTerm(alt)}
-                          className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                            targetTerm === alt
-                              ? "border-indigo-600 bg-indigo-50 text-indigo-700"
-                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                          }`}
-                        >
-                          {alt}
-                        </button>
-                      ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
 
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-700">

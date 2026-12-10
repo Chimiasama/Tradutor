@@ -3,21 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookMarked,
-  Camera,
   ClipboardCheck,
   FileText,
   Menu,
   Trash2,
   X,
 } from "lucide-react";
-import { CameraTranslator } from "./components/CameraTranslator";
 import { DocumentWorkspace } from "./components/DocumentWorkspace";
 import { TermInspectorPanel } from "./components/TermInspectorPanel";
 import { TranslationReviewWorkspace } from "./components/TranslationReviewWorkspace";
 import { WordBankView } from "./components/WordBankView";
+import { createBackup, readBackup } from "./lib/backup";
+import { downloadFile } from "./lib/download";
+import { sameTerm } from "./lib/reviewEngine";
 import {
   deleteProjectById,
   deleteWordBankEntry,
@@ -25,7 +26,8 @@ import {
   getAllReviewFlags,
   getAllWordBankEntries,
   saveProject,
-  saveReviewFlag,
+  saveProjectAndReviewFlags,
+  restoreLibrary,
   saveWordBankEntry,
 } from "./lib/db";
 import {
@@ -36,7 +38,7 @@ import {
   type WordOccurrence,
 } from "./types/translation";
 
-type WorkspaceTab = "documents" | "review" | "camera" | "wordbank";
+type WorkspaceTab = "documents" | "review" | "wordbank";
 
 interface InspectingTermState {
   term: string;
@@ -54,7 +56,12 @@ export default function App() {
   const [projects, setProjects] = useState<TranslationProject[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [wordBank, setWordBank] = useState<WordBankEntry[]>([]);
+  const wordsRef = useRef<WordBankEntry[]>([]);
   const [reviewFlags, setReviewFlags] = useState<UncertaintyFlag[]>([]);
+  const [loadingLibrary, setLoadingLibrary] = useState(true);
+  const [storageMessage, setStorageMessage] = useState<{ error: boolean; text: string }>();
+  const pendingWrite = useRef(false);
+  const [saving, setSaving] = useState(false);
 
   const [inspectingTerm, setInspectingTerm] = useState<InspectingTermState | null>(null);
   const [highlightLocation, setHighlightLocation] = useState<{
@@ -84,120 +91,121 @@ export default function App() {
         if (normalizedProjects.length > 0) {
           setActiveProjectId(normalizedProjects[0].id);
         }
+        wordsRef.current = loadedWords;
         setWordBank(loadedWords);
         setReviewFlags(loadedFlags);
       }
-    );
+    ).catch(() => {
+      if (mounted) setStorageMessage({ error: true, text: "Falha ao abrir os dados locais. Recarregue o aplicativo para tentar novamente." });
+    }).finally(() => {
+      if (mounted) setLoadingLibrary(false);
+    });
     return () => {
       mounted = false;
     };
   }, []);
 
-  const handleSaveProject = useCallback((project: TranslationProject) => {
-    setProjects((prev) => {
-      const exists = prev.some((p) => p.id === project.id);
-      const next = exists
-        ? prev.map((p) => (p.id === project.id ? project : p))
-        : [project, ...prev];
-      return next.sort((a, b) => b.updatedAt - a.updatedAt);
-    });
-    saveProject(project);
+  const writeLibrary = useCallback(async (write: () => Promise<void>): Promise<boolean> => {
+    if (pendingWrite.current) return false;
+
+    pendingWrite.current = true;
+    setSaving(true);
+    setStorageMessage(undefined);
+    try {
+      await write();
+      setStorageMessage({ error: false, text: "Dados salvos neste dispositivo." });
+      return true;
+    } catch (error) {
+      const duplicate = error instanceof DOMException && error.name === "ConstraintError";
+      setStorageMessage({
+        error: true,
+        text: duplicate
+          ? "A cópia contém registros que já existem. Nenhum dado foi substituído."
+          : "Falha ao gravar neste dispositivo. Verifique o espaço disponível e tente novamente.",
+      });
+      return false;
+    } finally {
+      pendingWrite.current = false;
+      setSaving(false);
+    }
   }, []);
 
-  const handleDeleteProject = useCallback(
-    async (id: string) => {
-      await deleteProjectById(id);
-      setProjects((prev) => {
-        const next = prev.filter((p) => p.id !== id);
-        if (activeProjectId === id) {
-          setActiveProjectId(next[0]?.id ?? null);
+  const handleSaveProject = useCallback(
+    async (project: TranslationProject, flags: UncertaintyFlag[] = []) =>
+      writeLibrary(async () => {
+        if (flags.length) {
+          await saveProjectAndReviewFlags(project, flags);
+          setReviewFlags((prev) => [...flags, ...prev.filter((f) => !flags.some((saved) => saved.id === f.id))]);
+        } else {
+          await saveProject(project);
         }
-        return next;
-      });
-    },
-    [activeProjectId]
-  );
-
-  const handleSaveWordToBank = useCallback(
-    async (payload: {
-      sourceTerm: string;
-      targetTerm: string;
-      sourceLanguage: string;
-      targetLanguage: string;
-      readingOrPronunciation?: string;
-      partOfSpeech?: string;
-      note?: string;
-      occurrence?: WordOccurrence;
-    }) => {
-      setWordBank((prev) => {
-        const existing = prev.find(
-          (w) =>
-            w.sourceTerm.toLowerCase() === payload.sourceTerm.toLowerCase() &&
-            w.targetLanguage === payload.targetLanguage
+        setProjects((prev) =>
+          [project, ...prev.filter((p) => p.id !== project.id)].sort((a, b) => b.updatedAt - a.updatedAt)
         );
-
-        let updatedEntry: WordBankEntry;
-        if (existing) {
-          const hasOcc =
-            payload.occurrence &&
-            existing.occurrences.some(
-              (o) =>
-                o.projectId === payload.occurrence!.projectId &&
-                o.pageNumber === payload.occurrence!.pageNumber &&
-                o.paragraphIndex === payload.occurrence!.paragraphIndex
-            );
-          updatedEntry = {
-            ...existing,
-            targetTerm: payload.targetTerm,
-            readingOrPronunciation:
-              payload.readingOrPronunciation || existing.readingOrPronunciation,
-            partOfSpeech: payload.partOfSpeech || existing.partOfSpeech,
-            note: payload.note || existing.note,
-            confirmed: true,
-            occurrences:
-              payload.occurrence && !hasOcc
-                ? [payload.occurrence, ...existing.occurrences]
-                : existing.occurrences,
-          };
-          saveWordBankEntry(updatedEntry);
-          return prev.map((w) => (w.id === existing.id ? updatedEntry : w));
-        }
-
-        updatedEntry = {
-          id: `wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          sourceTerm: payload.sourceTerm,
-          targetTerm: payload.targetTerm,
-          sourceLanguage: payload.sourceLanguage,
-          targetLanguage: payload.targetLanguage,
-          readingOrPronunciation: payload.readingOrPronunciation,
-          partOfSpeech: payload.partOfSpeech,
-          note: payload.note,
-          confirmed: true,
-          createdAt: Date.now(),
-          occurrences: payload.occurrence ? [payload.occurrence] : [],
-        };
-        saveWordBankEntry(updatedEntry);
-        return [updatedEntry, ...prev];
-      });
-    },
-    []
+      }),
+    [writeLibrary]
   );
 
-  const handleUpdateWordBankEntry = useCallback(async (id: string, targetTerm: string) => {
-    setWordBank((prev) =>
-      prev.map((w) => {
-        if (w.id !== id) return w;
-        const updated = { ...w, targetTerm };
-        saveWordBankEntry(updated);
-        return updated;
-      })
-    );
-  }, []);
+  const handleDeleteProject = async (id: string) => {
+    if (!window.confirm("Excluir este projeto e suas marcações de revisão?")) return;
+    await writeLibrary(async () => {
+      await deleteProjectById(id);
+      setProjects((prev) => prev.filter((p) => p.id !== id));
+      setReviewFlags((prev) => prev.filter((flag) => flag.projectId !== id));
+      if (activeProjectId === id) setActiveProjectId(projects.find((p) => p.id !== id)?.id ?? null);
+    });
+  };
 
-  const handleDeleteWordBankEntry = useCallback(async (id: string) => {
+  const handleSaveWordToBank = (payload: {
+    sourceTerm: string;
+    targetTerm: string;
+    sourceLanguage: string;
+    targetLanguage: string;
+    readingOrPronunciation?: string;
+    partOfSpeech?: string;
+    note?: string;
+    derivedFromReview?: boolean;
+    occurrence?: WordOccurrence;
+  }) => writeLibrary(async () => {
+    const { occurrence, ...fields } = payload;
+    const existing = wordsRef.current.find((entry) => sameTerm(entry, fields));
+    const occurrences = existing?.occurrences ?? [];
+    const hasOccurrence = occurrence && occurrences.some((item) =>
+      item.projectId === occurrence.projectId && item.pageNumber === occurrence.pageNumber &&
+      item.paragraphIndex === occurrence.paragraphIndex && item.lineRange === occurrence.lineRange
+    );
+    const entry: WordBankEntry = {
+      ...fields,
+      id: existing?.id ?? crypto.randomUUID(),
+      readingOrPronunciation: fields.readingOrPronunciation ?? existing?.readingOrPronunciation,
+      partOfSpeech: fields.partOfSpeech ?? existing?.partOfSpeech,
+      note: fields.note ?? existing?.note,
+      derivedFromReview: fields.derivedFromReview ?? existing?.derivedFromReview,
+      confirmed: true,
+      createdAt: existing?.createdAt ?? Date.now(),
+      occurrences: occurrence && !hasOccurrence ? [occurrence, ...occurrences] : occurrences,
+    };
+    await saveWordBankEntry(entry);
+    wordsRef.current = existing
+      ? wordsRef.current.map((item) => item.id === entry.id ? entry : item)
+      : [entry, ...wordsRef.current];
+    setWordBank(wordsRef.current);
+  });
+
+  const handleUpdateWordBankEntry = (id: string, targetTerm: string) => writeLibrary(async () => {
+    const existing = wordsRef.current.find((entry) => entry.id === id);
+    if (!existing) return;
+    const entry = { ...existing, targetTerm };
+    await saveWordBankEntry(entry);
+    wordsRef.current = wordsRef.current.map((item) => item.id === id ? entry : item);
+    setWordBank(wordsRef.current);
+  });
+
+  const handleDeleteWordBankEntry = (id: string) => writeLibrary(async () => {
     await deleteWordBankEntry(id);
-    setWordBank((prev) => prev.filter((w) => w.id !== id));
-  }, []);
+    wordsRef.current = wordsRef.current.filter((entry) => entry.id !== id);
+    setWordBank(wordsRef.current);
+  });
 
   const handleJumpToLocation = useCallback(
     (projectId: string, pageNumber: number, paragraphIndex: number) => {
@@ -210,29 +218,32 @@ export default function App() {
     [projects]
   );
 
-  const handleSaveReviewFlag = useCallback((flag: UncertaintyFlag) => {
-    setReviewFlags((prev) => [flag, ...prev]);
-    saveReviewFlag(flag);
-  }, []);
+  const handleBackup = async () => {
+    setStorageMessage(undefined);
+    try {
+      await downloadFile(createBackup({ projects, wordBank, reviewFlags }), "poliglota-backup.json");
+    } catch {
+      setStorageMessage({ error: true, text: "Falha ao exportar a cópia de segurança." });
+    }
+  };
 
-  const handleResolveReviewFlag = useCallback(
-    (flagId: string, resolvedTranslation?: string) => {
-      setReviewFlags((prev) =>
-        prev.map((f) => {
-          if (f.id !== flagId) return f;
-          const updated: UncertaintyFlag = {
-            ...f,
-            status: "resolved",
-            resolvedAt: Date.now(),
-            resolvedTranslation,
-          };
-          saveReviewFlag(updated);
-          return updated;
-        })
-      );
-    },
-    []
-  );
+  const handleRestore = async (file: File) => {
+    let data: Awaited<ReturnType<typeof readBackup>>;
+    try {
+      data = await readBackup(file);
+    } catch {
+      setStorageMessage({ error: true, text: "Arquivo inválido. Selecione uma cópia de segurança do Poliglota Studio." });
+      return;
+    }
+    await writeLibrary(async () => {
+      await restoreLibrary(data);
+      setProjects((prev) => [...prev, ...data.projects].sort((a, b) => b.updatedAt - a.updatedAt));
+      wordsRef.current = [...wordsRef.current, ...data.wordBank];
+      setWordBank(wordsRef.current);
+      setReviewFlags((prev) => [...prev, ...data.reviewFlags]);
+      setActiveProjectId((previous) => previous ?? data.projects[0]?.id ?? null);
+    });
+  };
 
   const openFlagsCount = reviewFlags.filter((f) => f.status === "open").length;
 
@@ -241,8 +252,6 @@ export default function App() {
       ? "Documentos, PDF Scan, Word e Mangás"
       : activeTab === "review"
       ? "Revisão Interativa e Glossário"
-      : activeTab === "camera"
-      ? "Câmera ao Vivo e Foto Traduzida"
       : "Banco de Palavras e Localizações";
 
   return (
@@ -313,22 +322,6 @@ export default function App() {
                 {openFlagsCount}
               </span>
             )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab("camera");
-              setMobileMenuOpen(false);
-            }}
-            className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
-              activeTab === "camera"
-                ? "bg-indigo-50 text-indigo-700"
-                : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-            }`}
-          >
-            <Camera className="h-4 w-4 shrink-0" />
-            <span>Câmera ao Vivo</span>
           </button>
 
           <button
@@ -433,27 +426,50 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {activeTab !== "camera" && (
+          <details className="relative shrink-0 text-sm">
+            <summary className="cursor-pointer rounded-md border border-slate-200 px-3 py-2">Backup</summary>
+            <div className="absolute right-0 z-20 mt-2 grid w-52 gap-1 rounded-lg border border-slate-200 bg-white p-2 shadow-lg">
               <button
                 type="button"
-                onClick={() => setActiveTab("camera")}
-                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                disabled={loadingLibrary || saving}
+                onClick={handleBackup}
+                className="rounded-md px-3 py-2 text-left hover:bg-slate-100"
               >
-                <Camera className="h-3.5 w-3.5" />
-                <span>Abrir câmera</span>
+                Baixar cópia
               </button>
-            )}
-          </div>
+              <label className="cursor-pointer rounded-md px-3 py-2 hover:bg-slate-100 focus-within:ring">
+                Restaurar cópia
+                <input
+                  aria-label="Restaurar cópia"
+                  className="sr-only"
+                  type="file"
+                  accept=".json,application/json"
+                  disabled={loadingLibrary || saving}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleRestore(file);
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+            </div>
+          </details>
         </header>
 
-        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
-          {activeTab === "documents" && (
+        {(saving || storageMessage) && (
+          <p
+            role={storageMessage?.error ? "alert" : "status"}
+            className={`px-4 py-2 text-sm sm:px-6 ${storageMessage?.error ? "bg-red-50 text-red-800" : "bg-slate-100 text-slate-700"}`}
+          >
+            {saving ? "Salvando…" : storageMessage?.text}
+          </p>
+        )}
+        <main aria-busy={loadingLibrary || saving} className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
+          {!loadingLibrary && activeTab === "documents" && (
             <DocumentWorkspace
               projects={projects}
               activeProjectId={activeProjectId}
               highlightLocation={highlightLocation}
-              wordBank={wordBank}
               onSelectProject={setActiveProjectId}
               onSaveProject={handleSaveProject}
               onInspectTerm={setInspectingTerm}
@@ -462,7 +478,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === "review" && (
+          {!loadingLibrary && activeTab === "review" && (
             <TranslationReviewWorkspace
               projects={projects}
               activeProjectId={activeProjectId}
@@ -470,19 +486,13 @@ export default function App() {
               reviewFlags={reviewFlags}
               onSelectProject={setActiveProjectId}
               onSaveProject={handleSaveProject}
-              onSaveReviewFlag={handleSaveReviewFlag}
-              onResolveReviewFlag={handleResolveReviewFlag}
               onSaveWordToBank={handleSaveWordToBank}
               onInspectTerm={setInspectingTerm}
               onGoToDocuments={() => setActiveTab("documents")}
             />
           )}
 
-          {activeTab === "camera" && (
-            <CameraTranslator wordBank={wordBank} onInspectTerm={setInspectingTerm} />
-          )}
-
-          {activeTab === "wordbank" && (
+          {!loadingLibrary && activeTab === "wordbank" && (
             <WordBankView
               entries={wordBank}
               onAddManualEntry={handleSaveWordToBank}
@@ -496,6 +506,7 @@ export default function App() {
 
       {inspectingTerm && (
         <TermInspectorPanel
+          key={JSON.stringify([inspectingTerm.term, inspectingTerm.occurrence])}
           term={inspectingTerm.term}
           initialTranslation={inspectingTerm.initialTranslation}
           contextSentence={inspectingTerm.contextSentence}
