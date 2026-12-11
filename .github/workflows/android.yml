@@ -57,6 +57,7 @@ jobs:
         run: |
           bunx --no-install cap add android
           bunx --no-install cap sync android
+          python3 .github/android-camera.py
           cd android
           echo "distributionSha256Sum=ed1a8d686605fd7c23bdf62c7fc7add1c5b23b2bbc3721e661934ef4a4911d7c" >> gradle/wrapper/gradle-wrapper.properties
           ./gradlew --no-daemon --init-script ../.github/gradle/maven-central.init.gradle assembleDebug
@@ -68,6 +69,8 @@ jobs:
           "$tools/apksigner" verify --verbose "$apk"
           "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/apk-info.txt"
           grep -F "package: name='com.chimiasama.tradutor'" "$RUNNER_TEMP/apk-info.txt"
+          "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/apk-manifest.txt"
+          grep -F 'android.media.action.IMAGE_CAPTURE' "$RUNNER_TEMP/apk-manifest.txt"
           unzip -l "$apk" | grep -F 'assets/public/index.html'
 
       - name: Disponibilizar APK

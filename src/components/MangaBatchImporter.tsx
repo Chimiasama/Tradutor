@@ -3,6 +3,7 @@ import {
   ArrowDownUp,
   ArrowLeft,
   ArrowRight,
+  Camera,
   FolderUp,
   GripVertical,
   ImagePlus,
@@ -59,7 +60,7 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
     [pages]
   );
 
-  const appendFiles = (incoming: File[]) => {
+  const appendFiles = (incoming: File[], suggestedTitle?: string) => {
     const validImages = incoming.filter(isSupportedImageFile);
     if (validImages.length === 0) return;
 
@@ -75,7 +76,7 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
     if (!taskTitle.trim()) {
       const firstName = sortedIncoming[0].name.replace(/\.[^.]+$/, "");
       onTaskTitleChange(
-        sortedIncoming.length > 1 ? `Mangá — ${firstName} (${sortedIncoming.length} pág.)` : firstName
+        suggestedTitle ?? (sortedIncoming.length > 1 ? `Mangá — ${firstName} (${sortedIncoming.length} pág.)` : firstName)
       );
     }
   };
@@ -198,13 +199,34 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
         }`}
       >
         <p className="text-sm font-medium text-slate-900">
-          Arraste múltiplas imagens de páginas aqui ou adicione abaixo
+          Fotografe as páginas ou selecione imagens já salvas.
         </p>
         <p className="mt-1 text-xs text-slate-500">
           As imagens serão importadas na ordem mostrada abaixo.
         </p>
 
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+          <label className="relative inline-flex cursor-pointer items-center gap-2 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700 focus-within:ring-2 focus-within:ring-indigo-600 focus-within:ring-offset-2">
+            <Camera className="h-4 w-4" />
+            <span>Fotografar página</span>
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="sr-only"
+              onChange={(event) => {
+                const input = event.currentTarget;
+                const photo = input.files?.[0];
+                if (photo) {
+                  const extension = photo.name.match(/\.[a-z0-9]+$/i)?.[0] ?? ".jpg";
+                  const name = `foto-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${extension}`;
+                  appendFiles([new File([photo], name, { type: photo.type })], "Mangá fotografado");
+                }
+                input.value = "";
+              }}
+            />
+          </label>
+
           <label className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap">
             <ImagePlus className="h-4 w-4" />
             <span>{pages.length > 0 ? "Adicionar mais páginas" : "Selecionar imagens"}</span>

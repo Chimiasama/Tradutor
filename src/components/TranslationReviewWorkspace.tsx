@@ -328,8 +328,8 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
       const paragraphIndex = Math.max(...page.segments.map((item) => item.paragraphIndex)) + 1;
       const part: TranslatedSegment = region.add
         ? { id: crypto.randomUUID(), pageNumber: page.pageNumber, paragraphIndex,
-            lineRange: String(paragraphIndex), originalText: "", translatedText: "", keyTerms: [], box2d }
-        : { ...segment, box2d };
+            lineRange: String(paragraphIndex), originalText: "", translatedText: "", keyTerms: [], regionType: "dialogue_bubble", box2d }
+        : { ...segment, regionType: segment.regionType ?? "dialogue_bubble", box2d };
       part.coordinate = buildSegmentCoordinate(activeProject.id, part);
 
       return {

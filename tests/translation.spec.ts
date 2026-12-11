@@ -239,3 +239,52 @@ test("importa PDF e Word e gera um PDF com texto pesquisável", async ({ page })
   await button(page, "Importar para tradução manual").click();
   await expect(page.getByText("Original em Word.", { exact: true })).toBeVisible();
 });
+
+test("acumula capturas da câmera em um único mangá na ordem das fotos", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: /Lote de Mangá/ }).click();
+  const camera = page.getByLabel("Fotografar página");
+  await expect(camera).toHaveAttribute("capture", "environment");
+  const images = await page.evaluate(() => ["#0080ff", "#ff8000"].map((color) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 32;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, 32, 32);
+    return canvas.toDataURL("image/jpeg").split(",")[1];
+  }));
+
+  for (const encoded of images) {
+    await camera.setInputFiles({ name: "camera.jpg", mimeType: "image/jpeg", buffer: Buffer.from(encoded, "base64") });
+  }
+  await expect(page.getByRole("button", { name: "Lote de Mangá (2 pág.)" })).toBeVisible();
+  await button(page, "Importar para tradução manual").click();
+  await button(page, "Revisar tradução").click();
+
+  for (const [index, channel] of [[0, 2], [1, 0]]) {
+    const image = page.getByRole("img", { name: `Página ${index + 1}`, exact: true });
+    await expect(image).toBeVisible();
+    await expect.poll(() => image.evaluate((img: HTMLImageElement, channel) => {
+      if (!img.complete || !img.naturalWidth) return 0;
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const ctx = canvas.getContext("2d")!;
+      ctx.drawImage(img, 0, 0, 1, 1);
+      return ctx.getImageData(0, 0, 1, 1).data[channel];
+    }, channel)).toBeGreaterThan(220);
+  }
+
+  await approveFirst(page, "Primeiro balão.");
+  await approveFirst(page, "Segundo balão.");
+  await navigate(page, "Documentos e Mangás");
+  const exported = page.waitForEvent("download");
+  await button(page, "Baixar PDF traduzido").click();
+  const bytes = await readFile(await (await exported).path());
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const loaded = getDocument({ data: Uint8Array.from(bytes) });
+  try {
+    expect((await loaded.promise).numPages).toBe(2);
+  } finally {
+    await loaded.destroy();
+  }
+});

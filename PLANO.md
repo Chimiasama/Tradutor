@@ -27,3 +27,9 @@ bun run build
 bunx --no-install playwright install chromium
 bun run test:e2e
 ```
+
+## Fotografar um mangá físico
+
+Abra **Documentos e Mangás → Lote de Mangá → Fotografar página** e faça uma foto de cada página. Confira a ordem do lote e importe. Na revisão, use **Marcar região** para indicar o primeiro balão e **Adicionar região** para os demais. Digite e aprove a tradução de cada trecho. Exporte **.TXT** para ler a tradução em sequência ou **Baixar PDF traduzido** para reunir as páginas com as traduções nas regiões marcadas.
+
+O APK chama a câmera do Android somente no botão de captura. Android pode abrir a câmera diretamente, pois o aplicativo de câmera é quem tem acesso ao sensor. A captura funciona sem OCR e sem tradução automática.
