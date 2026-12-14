@@ -274,16 +274,29 @@ test("acumula capturas da câmera em um único mangá na ordem das fotos", async
     }, channel)).toBeGreaterThan(220);
   }
 
-  await approveFirst(page, "Primeiro balão.");
-  await approveFirst(page, "Segundo balão.");
+  const pageFilter = page.getByRole("combobox", { name: "Filtrar por página" });
+  for (const [pageNumber, translation] of [[1, "Primeiro balão."], [2, "Segundo balão."]] as const) {
+    // Target the page explicitly instead of relying on the first edit button moving after an async save.
+    await pageFilter.selectOption(String(pageNumber));
+    await expect(page.getByRole("img", { name: `Página ${pageNumber}`, exact: true })).toBeVisible();
+    await approveFirst(page, translation);
+    await expect(page.getByRole("textbox", { name: "Tradução do trecho" })).toBeHidden();
+    await expect(page.getByText("Aprovado", { exact: true })).toBeVisible();
+  }
   await navigate(page, "Documentos e Mangás");
+  await expect(page.getByText("2 de 2 trechos aprovados.")).toBeVisible();
   const exported = page.waitForEvent("download");
   await button(page, "Baixar PDF traduzido").click();
   const bytes = await readFile(await (await exported).path());
   const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const loaded = getDocument({ data: Uint8Array.from(bytes) });
+  const loaded = getDocument({ data: Uint8Array.from(bytes), useSystemFonts: true });
   try {
-    expect((await loaded.promise).numPages).toBe(2);
+    const pdf = await loaded.promise;
+    expect(pdf.numPages).toBe(2);
+    for (const [pageNumber, translation] of [[1, "Primeiro balão."], [2, "Segundo balão."]] as const) {
+      const content = await (await pdf.getPage(pageNumber)).getTextContent();
+      expect(content.items.map((item) => "str" in item ? item.str : "").join(" ")).toContain(translation);
+    }
   } finally {
     await loaded.destroy();
   }
