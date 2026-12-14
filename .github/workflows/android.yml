@@ -58,6 +58,7 @@ jobs:
           bunx --no-install cap add android
           bunx --no-install cap sync android
           python3 .github/android-camera.py
+          python3 .github/android-icon.py
           cd android
           echo "distributionSha256Sum=ed1a8d686605fd7c23bdf62c7fc7add1c5b23b2bbc3721e661934ef4a4911d7c" >> gradle/wrapper/gradle-wrapper.properties
           ./gradlew --no-daemon --init-script ../.github/gradle/maven-central.init.gradle assembleDebug
@@ -71,7 +72,11 @@ jobs:
           grep -F "package: name='com.chimiasama.tradutor'" "$RUNNER_TEMP/apk-info.txt"
           "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/apk-manifest.txt"
           grep -F 'android.media.action.IMAGE_CAPTURE' "$RUNNER_TEMP/apk-manifest.txt"
+          "$tools/aapt" dump resources "$apk" > "$RUNNER_TEMP/apk-resources.txt"
+          grep -F 'mipmap/poliglota_launcher' "$RUNNER_TEMP/apk-resources.txt"
+          grep -F 'mipmap/poliglota_launcher_round' "$RUNNER_TEMP/apk-resources.txt"
           unzip -l "$apk" | grep -F 'assets/public/index.html'
+          unzip -l "$apk" | grep -F 'assets/public/poliglota-icon.svg'
 
       - name: Disponibilizar APK
         uses: actions/upload-artifact@v4
