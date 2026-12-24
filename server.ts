@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "4mb" }));
 
 const SUPPORTED_SOURCE_CODES = ["auto", "en", "ja", "es", "ru", "zh", "ko", "pt"] as const;
 const SUPPORTED_TARGET_CODES = ["en", "ja", "es", "ru", "zh", "ko", "pt"] as const;
@@ -32,7 +32,7 @@ const LANGUAGE_NAMES: Record<string, string> = {
 };
 
 const TranslateRequestSchema = z.object({
-  texts: z.array(z.string().max(8000)).min(1).max(120),
+  texts: z.array(z.string().max(16000)).min(1).max(300),
   sourceLanguage: z.enum(SUPPORTED_SOURCE_CODES).default("auto"),
   targetLanguage: z.enum(SUPPORTED_TARGET_CODES),
   glossary: z
@@ -173,6 +173,41 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 1500
   }
 }
 
+const MAX_CACHE_SIZE = 2500;
+const translationCache = new Map<string, string>();
+
+function getCacheKey(source: string, target: string, text: string): string {
+  return `${source}|${target}|${text}`;
+}
+
+function getCachedTranslation(source: string, target: string, text: string): string | undefined {
+  const key = getCacheKey(source, target, text);
+  const hit = translationCache.get(key);
+  if (hit === undefined) return undefined;
+  // Refresh insertion order (LRU)
+  translationCache.delete(key);
+  translationCache.set(key, hit);
+  return hit;
+}
+
+function setCachedTranslation(source: string, target: string, text: string, translated: string): void {
+  if (!text || text.length > 1500) return;
+  const key = getCacheKey(source, target, text);
+  if (translationCache.size >= MAX_CACHE_SIZE) {
+    const oldestKey = translationCache.keys().next().value;
+    if (oldestKey !== undefined) translationCache.delete(oldestKey);
+  }
+  translationCache.set(key, translated);
+}
+
+function hasTranslatableLetters(text: string): boolean {
+  return /\p{L}/u.test(text);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function translateViaLibreTranslate(
   text: string,
   sourceLanguage: SourceLangCode,
@@ -216,6 +251,64 @@ async function translateViaLibreTranslate(
   };
 }
 
+/**
+ * Primary classical NMT batch endpoint supporting multiple `q=` form values
+ * in a single POST request without delimiter hacks or frequent 429 throttling.
+ */
+async function translateBatchViaClients5Nmt(
+  items: string[],
+  sourceLanguage: SourceLangCode,
+  targetLanguage: TargetLangCode
+): Promise<{ translations: string[]; detectedCode?: string }> {
+  const params = new URLSearchParams({
+    client: "dict-chrome-ex",
+    sl: toGoogleLangCode(sourceLanguage),
+    tl: toGoogleLangCode(targetLanguage),
+  });
+  const form = new URLSearchParams();
+  for (const item of items) {
+    form.append("q", item);
+  }
+
+  const url = `https://clients5.google.com/translate_a/t?${params.toString()}`;
+  const response = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: form.toString(),
+      redirect: "error",
+    },
+    20000
+  );
+
+  if (!response.ok) {
+    throw new Error(`Clients5 NMT HTTP ${response.status}`);
+  }
+
+  const data = (await response.json()) as unknown;
+  if (!Array.isArray(data) || data.length !== items.length) {
+    throw new Error("Clients5 NMT unexpected response shape");
+  }
+
+  let detectedCode: string | undefined;
+  const translations = data.map((entry) => {
+    if (typeof entry === "string") return entry.trim();
+    if (Array.isArray(entry) && typeof entry[0] === "string") {
+      if (!detectedCode && typeof entry[1] === "string") {
+        detectedCode = normalizeLanguageCode(entry[1]);
+      }
+      return entry[0].trim();
+    }
+    return "";
+  });
+
+  return { translations, detectedCode };
+}
+
 async function translateViaGoogleClassicNmt(
   text: string,
   sourceLanguage: SourceLangCode,
@@ -236,6 +329,7 @@ async function translateViaGoogleClassicNmt(
       Accept: "application/json",
       "User-Agent": "Mozilla/5.0",
     },
+    redirect: "error",
   });
 
   if (!response.ok) {
@@ -292,7 +386,7 @@ async function translateViaMyMemory(
     return { translated: text, detectedCode: effectiveSource };
   }
 
-  // MyMemory GET supports up to ~500 chars reliably; split long text by sentences if needed
+  // MyMemory GET supports up to ~450 chars reliably; split long text by sentences if needed
   const chunks: string[] = [];
   if (text.length <= 450) {
     chunks.push(text);
@@ -317,9 +411,21 @@ async function translateViaMyMemory(
       langpair: `${toMyMemoryLangCode(effectiveSource)}|${toMyMemoryLangCode(targetLanguage)}`,
     });
     const url = `https://api.mymemory.translated.net/get?${params.toString()}`;
-    const response = await fetchWithTimeout(url, { method: "GET" });
-    if (!response.ok) {
-      throw new Error(`MyMemory HTTP ${response.status}`);
+
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      response = await fetchWithTimeout(url, { method: "GET" });
+      if (response.status !== 429) break;
+      const retryAfterSec = Number(response.headers.get("retry-after"));
+      const delayMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(2000, retryAfterSec * 1000)
+          : 450 * Math.pow(2, attempt);
+      await sleep(delayMs);
+    }
+
+    if (!response || !response.ok) {
+      throw new Error(`MyMemory HTTP ${response?.status ?? 0}`);
     }
     const data = (await response.json()) as {
       responseStatus?: number;
@@ -341,8 +447,8 @@ async function translateSingleText(
   sourceLanguage: SourceLangCode,
   targetLanguage: TargetLangCode
 ): Promise<{ translated: string; detectedCode?: string; confidence?: number; engine: string }> {
-  if (!text.trim()) {
-    return { translated: "", engine: "noop" };
+  if (!text.trim() || !hasTranslatableLetters(text)) {
+    return { translated: text, engine: "noop" };
   }
 
   // 1. Optional self-hosted LibreTranslate configured on the server
@@ -352,23 +458,34 @@ async function translateSingleText(
       return { ...libre, engine: "libretranslate" };
     }
   } catch {
-    // Fall through to standard classical NMT engine
+    // Fall through
   }
 
-  // 2. Classic Google Translate NMT endpoint (non-LLM)
+  // 2. Primary fast classical NMT endpoint
+  try {
+    const batch = await translateBatchViaClients5Nmt([text], sourceLanguage, targetLanguage);
+    return {
+      translated: batch.translations[0] ?? text,
+      detectedCode: batch.detectedCode,
+      confidence: batch.detectedCode ? 0.92 : undefined,
+      engine: "google_nmt",
+    };
+  } catch {
+    // Fall through
+  }
+
+  // 3. Secondary classic Google Translate NMT endpoint
   try {
     const result = await translateViaGoogleClassicNmt(text, sourceLanguage, targetLanguage);
     return { ...result, engine: "google_nmt" };
   } catch {
-    // Fall through to MyMemory SMT/TM fallback
+    // Fall through
   }
 
-  // 3. MyMemory translation memory / SMT fallback
+  // 4. MyMemory translation memory / SMT fallback
   const mm = await translateViaMyMemory(text, sourceLanguage, targetLanguage);
   return { ...mm, confidence: 0.72, engine: "mymemory" };
 }
-
-const BATCH_DELIMITER = "\n@@SEG_SPLIT_9821@@\n";
 
 async function translateBatchWithClassicEngine(
   texts: string[],
@@ -385,11 +502,8 @@ async function translateBatchWithClassicEngine(
   let detectedConfidence: number | undefined;
   let usedEngine = "google_nmt";
 
-  // Group non-empty texts into ~1800 char batches for faster processing
-  const batches: Array<{ indices: number[]; items: string[] }> = [];
-  let currentIndices: number[] = [];
-  let currentItems: string[] = [];
-  let currentLen = 0;
+  // Deduplicate unique translatable items and serve cache hits immediately
+  const uniqueMap = new Map<string, number[]>();
 
   for (let i = 0; i < texts.length; i++) {
     const trimmed = texts[i].trim();
@@ -397,64 +511,75 @@ async function translateBatchWithClassicEngine(
       results[i] = "";
       continue;
     }
-
-    if (
-      currentItems.length > 0 &&
-      (currentLen + trimmed.length + BATCH_DELIMITER.length > 1800 || currentItems.length >= 12)
-    ) {
-      batches.push({ indices: currentIndices, items: currentItems });
-      currentIndices = [];
-      currentItems = [];
-      currentLen = 0;
-    }
-
-    currentIndices.push(i);
-    currentItems.push(trimmed);
-    currentLen += trimmed.length + BATCH_DELIMITER.length;
-  }
-
-  if (currentItems.length > 0) {
-    batches.push({ indices: currentIndices, items: currentItems });
-  }
-
-  for (const batch of batches) {
-    if (batch.items.length === 1) {
-      const single = await translateSingleText(batch.items[0], sourceLanguage, targetLanguage);
-      results[batch.indices[0]] = single.translated.trim();
-      if (!detectedCode && single.detectedCode) detectedCode = single.detectedCode;
-      if (detectedConfidence === undefined && single.confidence !== undefined) {
-        detectedConfidence = single.confidence;
-      }
-      if (single.engine !== "noop") usedEngine = single.engine;
+    if (!hasTranslatableLetters(trimmed)) {
+      results[i] = trimmed;
       continue;
     }
 
-    const joined = batch.items.join(BATCH_DELIMITER);
-    let batchSucceeded = false;
-
-    try {
-      const combined = await translateSingleText(joined, sourceLanguage, targetLanguage);
-      const split = combined.translated.split(/\s*@@\s*SEG_SPLIT_9821\s*@@\s*/i);
-      if (split.length === batch.items.length) {
-        batch.indices.forEach((origIdx, localIdx) => {
-          results[origIdx] = split[localIdx].trim();
-        });
-        if (!detectedCode && combined.detectedCode) detectedCode = combined.detectedCode;
-        if (detectedConfidence === undefined && combined.confidence !== undefined) {
-          detectedConfidence = combined.confidence;
-        }
-        if (combined.engine !== "noop") usedEngine = combined.engine;
-        batchSucceeded = true;
-      }
-    } catch {
-      batchSucceeded = false;
+    const cached = getCachedTranslation(sourceLanguage, targetLanguage, trimmed);
+    if (cached !== undefined) {
+      results[i] = cached;
+      continue;
     }
 
-    if (!batchSucceeded) {
-      // Translate items individually in small pairs to avoid rate limits
-      for (let k = 0; k < batch.items.length; k++) {
-        const single = await translateSingleText(batch.items[k], sourceLanguage, targetLanguage);
-        results[batch.indices[k]] = single.translated.trim();
+    const indices = uniqueMap.get(trimmed);
+    if (indices) {
+      indices.push(i);
+    } else {
+      uniqueMap.set(trimmed, [i]);
+    }
+  }
+
+  const uniqueTexts = Array.from(uniqueMap.keys());
+  if (uniqueTexts.length === 0) {
+    return {
+      translations: results,
+      detectedCode: sourceLanguage === "auto" ? undefined : sourceLanguage,
+      confidence: sourceLanguage === "auto" ? undefined : 1,
+      engine: "cache",
+    };
+  }
+
+  // Build batches up to 40 items / ~3500 chars for native POST array translation
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let currentLen = 0;
+
+  for (const item of uniqueTexts) {
+    if (current.length > 0 && (current.length >= 40 || currentLen + item.length > 3500)) {
+      batches.push(current);
+      current = [];
+      currentLen = 0;
+    }
+    current.push(item);
+    currentLen += item.length;
+  }
+  if (current.length > 0) batches.push(current);
+
+  const hasLibreTranslate = Boolean(getValidatedLibreTranslateUrl());
+
+  for (const batch of batches) {
+    let translatedBatch: string[] | null = null;
+
+    // Try primary native batch endpoint first (unless custom LibreTranslate is configured)
+    if (!hasLibreTranslate) {
+      try {
+        const res = await translateBatchViaClients5Nmt(batch, sourceLanguage, targetLanguage);
+        translatedBatch = res.translations;
+        if (!detectedCode && res.detectedCode) detectedCode = res.detectedCode;
+        if (detectedConfidence === undefined && res.detectedCode) detectedConfidence = 0.92;
+        usedEngine = "google_nmt";
+      } catch {
+        translatedBatch = null;
+      }
+    }
+
+    // Fallback: translate items individually through the full fallback chain
+    if (!translatedBatch) {
+      translatedBatch = [];
+      for (const item of batch) {
+        const single = await translateSingleText(item, sourceLanguage, targetLanguage);
+        translatedBatch.push(single.translated.trim());
         if (!detectedCode && single.detectedCode) detectedCode = single.detectedCode;
         if (detectedConfidence === undefined && single.confidence !== undefined) {
           detectedConfidence = single.confidence;
@@ -462,6 +587,15 @@ async function translateBatchWithClassicEngine(
         if (single.engine !== "noop") usedEngine = single.engine;
       }
     }
+
+    batch.forEach((origText, idx) => {
+      const value = (translatedBatch![idx] ?? origText).trim();
+      setCachedTranslation(sourceLanguage, targetLanguage, origText, value);
+      const positions = uniqueMap.get(origText) || [];
+      for (const pos of positions) {
+        results[pos] = value;
+      }
+    });
   }
 
   return {
@@ -479,8 +613,13 @@ app.get("/api/health", (_req, res) => {
 app.post("/api/translate/machine", async (req, res) => {
   const parsed = TranslateRequestSchema.safeParse(req.body);
   if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const detail = firstIssue
+      ? ` (${firstIssue.path.join(".") || "payload"}: ${firstIssue.message})`
+      : "";
+    console.warn("Translate validation failed:", detail);
     res.status(400).json({
-      error: "Dados de tradução inválidos.",
+      error: `Dados de tradução inválidos${detail}.`,
     });
     return;
   }
