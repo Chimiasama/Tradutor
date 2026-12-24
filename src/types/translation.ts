@@ -18,12 +18,12 @@ export const TARGET_LANGUAGES: LanguageOption[] = [
 ];
 
 export const SOURCE_LANGUAGE_OPTIONS: Array<{ code: LanguageCode; label: string; nativeName: string }> = [
-  { code: "auto", label: "Não informado", nativeName: "Auto" },
+  { code: "auto", label: "Detectar automaticamente", nativeName: "Auto" },
   ...TARGET_LANGUAGES.map((l) => ({ code: l.code, label: l.label, nativeName: l.nativeName })),
 ];
 
 export function getLanguageLabel(code: string): string {
-  if (code === "auto") return "Não informado";
+  if (code === "auto") return "Detecção automática";
   const found = TARGET_LANGUAGES.find((l) => l.code === code);
   return found ? `${found.label} (${found.nativeName})` : code.toUpperCase();
 }

@@ -469,6 +469,7 @@ export default function App() {
             <DocumentWorkspace
               projects={projects}
               activeProjectId={activeProjectId}
+              wordBank={wordBank}
               highlightLocation={highlightLocation}
               onSelectProject={setActiveProjectId}
               onSaveProject={handleSaveProject}

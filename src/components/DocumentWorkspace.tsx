@@ -1,7 +1,9 @@
 import { downloadFile } from "../lib/download";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   BookMarked,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
@@ -12,6 +14,8 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Pause,
+  Play,
   Plus,
   Sparkles,
   Upload,
@@ -25,29 +29,38 @@ import {
   loadRawTextAsDocumentSource,
   sortImageFilesNaturally,
   type LoadedDocumentSource,
+  type ParagraphChunk,
 } from "../lib/documentEngine";
 import {
   exportTranslatedDocx,
   exportTranslatedImagesZip,
   exportTranslatedPdf,
 } from "../lib/exportEngine";
+import {
+  matchWordBankTermsInSegment,
+  translateTextsWithoutAi,
+} from "../lib/machineTranslate";
+import { runLocalOcrOnImage, terminateOcrWorkers } from "../lib/ocrEngine";
 import { buildSegmentCoordinate, getDisplayTranslation } from "../lib/reviewEngine";
 import { MangaBatchImporter, type QueuedMangaPage } from "./MangaBatchImporter";
 import {
   getLanguageLabel,
   SOURCE_LANGUAGE_OPTIONS,
   TARGET_LANGUAGES,
+  type CadenceMode,
   type LanguageCode,
   type MangaReadingDirection,
   type TranslatedPage,
   type TranslatedSegment,
   type TranslationProject,
+  type WordBankEntry,
   type WordOccurrence,
 } from "../types/translation";
 
 interface DocumentWorkspaceProps {
   projects: TranslationProject[];
   activeProjectId: string | null;
+  wordBank: WordBankEntry[];
   highlightLocation: { projectId: string; pageNumber: number; paragraphIndex: number } | null;
   onSelectProject: (id: string) => void;
   onSaveProject: (project: TranslationProject) => Promise<boolean>;
@@ -63,7 +76,42 @@ interface DocumentWorkspaceProps {
   onOpenReview: () => void;
 }
 
-async function prepareProjectPages(
+const CADENCE_DELAY_MS: Record<CadenceMode, number> = {
+  conservative: 800,
+  balanced: 260,
+  fast: 60,
+};
+
+function buildSegmentsFromChunks(
+  projectId: string,
+  pageNumber: number,
+  chunks: ParagraphChunk[],
+  translations: string[],
+  targetLanguage: string,
+  wordBank: WordBankEntry[]
+): TranslatedSegment[] {
+  return chunks.map((chunk, idx) => {
+    const segment: TranslatedSegment = {
+      id: `${projectId}-p${pageNumber}-r${chunk.paragraphIndex}`,
+      pageNumber,
+      paragraphIndex: chunk.paragraphIndex,
+      lineRange: chunk.lineRange,
+      readingOrder: chunk.readingOrder,
+      regionType: chunk.regionType,
+      box2d: chunk.box2d,
+      originalText: chunk.text,
+      translatedText: translations[idx] ?? "",
+      reviewStatus: "unreviewed",
+      keyTerms: matchWordBankTermsInSegment(chunk.text, targetLanguage, wordBank),
+    };
+    return {
+      ...segment,
+      coordinate: buildSegmentCoordinate(projectId, segment),
+    };
+  });
+}
+
+async function prepareProjectPagesManual(
   project: TranslationProject,
   source: LoadedDocumentSource
 ): Promise<TranslationProject> {
@@ -75,30 +123,32 @@ async function prepareProjectPages(
   for (let pageNumber = project.startPage; pageNumber <= project.endPage; pageNumber++) {
     const page = pages[pageNumber - 1];
     if (page.status === "done") {
-      if (page.extractionMode === "ocr_vision" && !page.imageDataUrl) {
-        const payload = await extractSinglePagePayload(source, pageNumber, true);
+      if ((page.extractionMode === "ocr_vision" || source.pdfDoc) && !page.imageDataUrl) {
+        const payload = await extractSinglePagePayload(
+          source,
+          pageNumber,
+          page.extractionMode === "ocr_vision",
+          { includePdfPreview: source.totalPages <= 35 }
+        );
         pages[pageNumber - 1] = { ...page, imageDataUrl: payload.previewDataUrl };
       }
       continue;
     }
 
     const payload = await extractSinglePagePayload(source, pageNumber, source.kind === "pdf_scan");
-    const paragraphs = payload.mode === "text"
-      ? payload.paragraphs ?? []
-      : [{ paragraphIndex: 1, lineRange: "1", text: "" }];
+    const paragraphs: ParagraphChunk[] =
+      payload.mode === "text"
+        ? payload.paragraphs ?? []
+        : [{ paragraphIndex: 1, lineRange: "1", text: "" }];
 
-    const segments = paragraphs.map(({ paragraphIndex, lineRange, text }) => {
-      const segment: TranslatedSegment = {
-        id: `${project.id}-p${pageNumber}-r${paragraphIndex}`,
-        pageNumber,
-        paragraphIndex,
-        lineRange,
-        originalText: text,
-        translatedText: "",
-        keyTerms: [],
-      };
-      return { ...segment, coordinate: buildSegmentCoordinate(project.id, segment) };
-    });
+    const segments = buildSegmentsFromChunks(
+      project.id,
+      pageNumber,
+      paragraphs,
+      paragraphs.map(() => ""),
+      project.targetLanguage,
+      []
+    );
 
     pages[pageNumber - 1] = {
       ...page,
@@ -124,6 +174,7 @@ async function prepareProjectPages(
 export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   projects,
   activeProjectId,
+  wordBank,
   highlightLocation,
   onSelectProject,
   onSaveProject,
@@ -138,6 +189,16 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
   // Live file sources kept in memory per project ID (never duplicated in IndexedDB)
   const sourcesRef = useRef<Map<string, LoadedDocumentSource>>(new Map());
+  const wordBankRef = useRef<WordBankEntry[]>(wordBank);
+  wordBankRef.current = wordBank;
+
+  // Automatic cadenced translation run controls
+  const [runningProjectId, setRunningProjectId] = useState<string | null>(null);
+  const [autoProgressNote, setAutoProgressNote] = useState<string | null>(null);
+  const [autoRunError, setAutoRunError] = useState<string | null>(null);
+  const pauseRequestedRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const [confirmLangChoice, setConfirmLangChoice] = useState<Exclude<LanguageCode, "auto">>("en");
 
   // New upload composer state
   const [composerOpen, setComposerOpen] = useState(projects.length === 0);
@@ -150,7 +211,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const [mangaReadingDirection, setMangaReadingDirection] =
     useState<MangaReadingDirection>("rtl_manga");
   const [sourceLang, setSourceLang] = useState<LanguageCode>("auto");
-  const [targetLang, setTargetLang] = useState<Exclude<LanguageCode, "auto">>("en");
+  const [targetLang, setTargetLang] = useState<Exclude<LanguageCode, "auto">>("pt");
+  const [cadence, setCadence] = useState<CadenceMode>("balanced");
   const [treatPdfAsImages, setTreatPdfAsImages] = useState(false);
   const [pageRangeStart, setPageRangeStart] = useState(1);
   const [pageRangeEnd, setPageRangeEnd] = useState<number | "">("");
@@ -172,12 +234,15 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const [exportError, setExportError] = useState<string | null>(null);
   const [reattachError, setReattachError] = useState<string | null>(null);
   const [reattaching, setReattaching] = useState(false);
-  const [exportPartial, setExportPartial] = useState(false);
+  const [exportPartial, setExportPartial] = useState(true);
 
-  // Cleanup active document sources on unmount
+  // Cleanup active document sources and OCR workers on unmount
   useEffect(() => {
     const map = sourcesRef.current;
     return () => {
+      pauseRequestedRef.current = true;
+      abortControllerRef.current?.abort();
+      terminateOcrWorkers().catch(() => {});
       map.forEach((src) => src.cleanup());
       map.clear();
     };
@@ -185,9 +250,20 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
   const mangaBatchRef = useRef(mangaBatchPages);
   mangaBatchRef.current = mangaBatchPages;
-  useEffect(() => () => {
-    for (const page of mangaBatchRef.current) URL.revokeObjectURL(page.previewUrl);
-  }, []);
+  useEffect(
+    () => () => {
+      for (const page of mangaBatchRef.current) URL.revokeObjectURL(page.previewUrl);
+    },
+    []
+  );
+
+  // Sync confirmation language selector when awaiting confirmation
+  useEffect(() => {
+    const code = activeProject?.pendingLanguageCheck?.detected.code;
+    if (code && TARGET_LANGUAGES.some((l) => l.code === code)) {
+      setConfirmLangChoice(code as Exclude<LanguageCode, "auto">);
+    }
+  }, [activeProject?.pendingLanguageCheck?.detected.code]);
 
   // Handle jump from Word Bank
   useEffect(() => {
@@ -212,9 +288,268 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     }
   }, [activeProject?.id]);
 
-  const handleImportDocument = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runCadencedAutoTranslation = async (
+    initialProject: TranslationProject,
+    source?: LoadedDocumentSource
+  ) => {
+    if (runningProjectId) return;
+
+    pauseRequestedRef.current = false;
+    setAutoRunError(null);
+    setRunningProjectId(initialProject.id);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    let working: TranslationProject = {
+      ...initialProject,
+      status: "running",
+      pendingLanguageCheck: undefined,
+      errorMessage: undefined,
+      updatedAt: Date.now(),
+    };
+
+    const rangeTotalPages = Math.max(1, working.endPage - working.startPage + 1);
+    const delayMs = CADENCE_DELAY_MS[working.cadence] ?? 260;
+
+    try {
+      await onSaveProject(working);
+
+      for (let pageNumber = working.startPage; pageNumber <= working.endPage; pageNumber++) {
+        if (pauseRequestedRef.current || controller.signal.aborted) {
+          working = {
+            ...working,
+            status: "paused",
+            updatedAt: Date.now(),
+          };
+          await onSaveProject(working);
+          return;
+        }
+
+        const existingPage = working.pages[pageNumber - 1];
+        const hasTranslatedSegments =
+          existingPage.status === "done" &&
+          existingPage.segments.length > 0 &&
+          existingPage.segments.some((s) => Boolean(getDisplayTranslation(s).trim()));
+
+        if (hasTranslatedSegments) {
+          continue;
+        }
+
+        const stepNum = pageNumber - working.startPage + 1;
+        const effectiveSourceLang = (working.confirmedSourceLanguage ||
+          working.sourceLanguage ||
+          "auto") as LanguageCode;
+
+        let chunks: ParagraphChunk[] = [];
+        let previewDataUrl = existingPage.imageDataUrl;
+        let extractionMode = existingPage.extractionMode;
+
+        // If page already has original text segments (e.g., previously imported manually), translate them directly
+        const existingWithText = existingPage.segments.filter((s) => s.originalText.trim().length > 0);
+        if (existingPage.status === "done" && existingWithText.length > 0) {
+          chunks = existingWithText.map((s) => ({
+            paragraphIndex: s.paragraphIndex,
+            lineRange: s.lineRange,
+            text: s.originalText,
+            box2d: s.box2d,
+            regionType: s.regionType,
+            readingOrder: s.readingOrder,
+          }));
+        } else {
+          if (!source) {
+            throw new Error(
+              `Reanexe o arquivo original (${working.fileName}) para processar a página ${pageNumber}.`
+            );
+          }
+
+          setAutoProgressNote(
+            `Página ${pageNumber} (${stepNum}/${rangeTotalPages}) — Extraindo texto e coordenadas...`
+          );
+
+          const payload = await extractSinglePagePayload(
+            source,
+            pageNumber,
+            working.kind === "pdf_scan",
+            { includePdfPreview: source.totalPages <= 35 }
+          );
+
+          extractionMode = payload.mode;
+          previewDataUrl = payload.previewDataUrl ?? previewDataUrl;
+
+          if (payload.mode === "text") {
+            chunks = payload.paragraphs ?? [];
+          } else if (payload.previewDataUrl) {
+            setAutoProgressNote(
+              `Página ${pageNumber} (${stepNum}/${rangeTotalPages}) — Executando OCR local (sem IA)...`
+            );
+            const ocrResult = await runLocalOcrOnImage(payload.previewDataUrl, {
+              sourceLanguage: effectiveSourceLang,
+              isManga: working.kind === "manga_image",
+              readingDirection: working.readingDirection,
+            });
+            chunks = ocrResult.chunks;
+          }
+        }
+
+        if (pauseRequestedRef.current || controller.signal.aborted) {
+          working = { ...working, status: "paused", updatedAt: Date.now() };
+          await onSaveProject(working);
+          return;
+        }
+
+        let updatedPage: TranslatedPage;
+
+        if (chunks.length === 0) {
+          updatedPage = {
+            ...existingPage,
+            status: "done",
+            extractionMode,
+            imageDataUrl: previewDataUrl,
+            segments: [],
+            errorMessage: undefined,
+          };
+        } else {
+          setAutoProgressNote(
+            `Página ${pageNumber} (${stepNum}/${rangeTotalPages}) — Traduzindo ${chunks.length} trecho(s) automaticamente...`
+          );
+
+          const mtResponse = await translateTextsWithoutAi({
+            texts: chunks.map((c) => c.text),
+            sourceLanguage: effectiveSourceLang,
+            targetLanguage: working.targetLanguage,
+            wordBank: wordBankRef.current,
+            signal: controller.signal,
+          });
+
+          const segments = buildSegmentsFromChunks(
+            working.id,
+            pageNumber,
+            chunks,
+            mtResponse.translations,
+            working.targetLanguage,
+            wordBankRef.current
+          );
+
+          updatedPage = {
+            ...existingPage,
+            status: "done",
+            extractionMode,
+            imageDataUrl: previewDataUrl,
+            detectedLanguage: mtResponse.detectedLanguage,
+            segments,
+            errorMessage: undefined,
+          };
+
+          const pagesCopy = [...working.pages];
+          pagesCopy[pageNumber - 1] = updatedPage;
+
+          const shouldAskLangConfirmation =
+            !working.confirmedSourceLanguage &&
+            working.sourceLanguage === "auto" &&
+            mtResponse.detectedLanguage.needsConfirmation &&
+            pageNumber < working.endPage;
+
+          working = {
+            ...working,
+            pages: pagesCopy,
+            processedPages: pagesCopy.filter((p) => p.status === "done").length,
+            status: shouldAskLangConfirmation ? "awaiting_language" : "running",
+            pendingLanguageCheck: shouldAskLangConfirmation
+              ? { pageNumber, detected: mtResponse.detectedLanguage }
+              : undefined,
+            updatedAt: Date.now(),
+          };
+
+          await onSaveProject(working);
+          setSelectedPageNum(pageNumber);
+
+          if (shouldAskLangConfirmation) {
+            return;
+          }
+
+          if (pageNumber < working.endPage && delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+          continue;
+        }
+
+        const pagesCopy = [...working.pages];
+        pagesCopy[pageNumber - 1] = updatedPage;
+        working = {
+          ...working,
+          pages: pagesCopy,
+          processedPages: pagesCopy.filter((p) => p.status === "done").length,
+          updatedAt: Date.now(),
+        };
+
+        await onSaveProject(working);
+        setSelectedPageNum(pageNumber);
+
+        if (pageNumber < working.endPage && delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+
+      working = {
+        ...working,
+        status: "completed",
+        pendingLanguageCheck: undefined,
+        errorMessage: undefined,
+        updatedAt: Date.now(),
+      };
+      await onSaveProject(working);
+    } catch (err) {
+      if (controller.signal.aborted || pauseRequestedRef.current) {
+        working = { ...working, status: "paused", updatedAt: Date.now() };
+        await onSaveProject(working);
+      } else {
+        const message =
+          err instanceof Error ? err.message : "Erro ao executar a tradução automática.";
+        setAutoRunError(message);
+        working = {
+          ...working,
+          status: "error",
+          errorMessage: message,
+          updatedAt: Date.now(),
+        };
+        await onSaveProject(working);
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setRunningProjectId(null);
+      setAutoProgressNote(null);
+    }
+  };
+
+  const handlePauseAutoTranslation = () => {
+    pauseRequestedRef.current = true;
+    abortControllerRef.current?.abort();
+  };
+
+  const handleConfirmLanguageAndResume = async (chosenCode: Exclude<LanguageCode, "auto">) => {
+    if (!activeProject) return;
+    const updated: TranslationProject = {
+      ...activeProject,
+      confirmedSourceLanguage: chosenCode,
+      pendingLanguageCheck: undefined,
+      status: "paused",
+      pages: activeProject.pages.map((p) =>
+        p.pageNumber === activeProject.pendingLanguageCheck?.pageNumber
+          ? { ...p, languageConfirmedByUser: true }
+          : p
+      ),
+      updatedAt: Date.now(),
+    };
+    if (await onSaveProject(updated)) {
+      const source = sourcesRef.current.get(activeProject.id);
+      void runCadencedAutoTranslation(updated, source);
+    }
+  };
+
+  const startImportWorkflow = async (mode: "auto" | "manual") => {
     setComposerError(null);
+    setAutoRunError(null);
     setLoadingFile(true);
 
     try {
@@ -272,25 +607,39 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         sourceLanguage: sourceLang,
         confirmedSourceLanguage: sourceLang !== "auto" ? sourceLang : undefined,
         targetLanguage: targetLang,
-        cadence: "balanced",
+        cadence,
         startPage: safeStart,
         endPage: safeEnd,
-        status: "idle",
+        status: mode === "auto" ? "running" : "idle",
         createdAt: Date.now(),
         updatedAt: Date.now(),
         pages: emptyPages,
       };
 
-      try {
-        if (!(await onSaveProject(await prepareProjectPages(newProject, source)))) {
+      if (mode === "manual") {
+        try {
+          if (!(await onSaveProject(await prepareProjectPagesManual(newProject, source)))) {
+            source.cleanup();
+            return;
+          }
+          sourcesRef.current.set(projectId, source);
+        } catch (err) {
           source.cleanup();
-          return;
+          throw err;
         }
-        sourcesRef.current.set(projectId, source);
-      } catch (err) {
-        source.cleanup();
-        throw err;
+      } else {
+        try {
+          if (!(await onSaveProject(newProject))) {
+            source.cleanup();
+            return;
+          }
+          sourcesRef.current.set(projectId, source);
+        } catch (err) {
+          source.cleanup();
+          throw err;
+        }
       }
+
       onSelectProject(projectId);
       setSelectedPageNum(safeStart);
       setComposerOpen(false);
@@ -301,11 +650,21 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       setPastedText("");
       setPastedTitle("");
 
+      if (mode === "auto") {
+        setLoadingFile(false);
+        void runCadencedAutoTranslation(newProject, source);
+        return;
+      }
     } catch (err) {
       setComposerError(err instanceof Error ? err.message : "Não foi possível preparar o arquivo.");
     } finally {
       setLoadingFile(false);
     }
+  };
+
+  const handleImportDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await startImportWorkflow("auto");
   };
 
   const handleLoadSampleManga = async () => {
@@ -322,7 +681,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         previewUrl: URL.createObjectURL(renamed),
       },
     ]);
-    setSourceLang("auto");
+    setSourceLang("ja");
     setTargetLang("pt");
   };
 
@@ -335,24 +694,62 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       let orderedFiles = files;
       if (activeProject.kind === "manga_image" && paths.every(Boolean)) {
         const byName = new Map(files.map((file) => [file.name, file]));
-        if (byName.size !== files.length || paths.length !== files.length ||
-            new Set(paths).size !== files.length || paths.some((name) => !byName.has(name!))) {
+        if (
+          byName.size !== files.length ||
+          paths.length !== files.length ||
+          new Set(paths).size !== files.length ||
+          paths.some((name) => !byName.has(name!))
+        ) {
           throw new Error("Selecione as imagens originais com os mesmos nomes e sem duplicatas.");
         }
         orderedFiles = paths.map((name) => byName.get(name!)!);
       }
 
-      const source = await loadFilesAsDocumentSource(orderedFiles, activeProject.kind === "pdf_scan");
+      const source = await loadFilesAsDocumentSource(
+        orderedFiles,
+        activeProject.kind === "pdf_scan"
+      );
       try {
-        if (source.kind !== activeProject.kind || source.totalPages !== activeProject.totalPages ||
-            source.fileSizeBytes !== activeProject.fileSizeBytes ||
-            (source.kind !== "manga_image" && source.fileName !== activeProject.fileName)) {
+        if (
+          source.kind !== activeProject.kind ||
+          source.totalPages !== activeProject.totalPages ||
+          source.fileSizeBytes !== activeProject.fileSizeBytes ||
+          (source.kind !== "manga_image" && source.fileName !== activeProject.fileName)
+        ) {
           throw new Error("O arquivo selecionado não corresponde aos dados do original.");
         }
-        if (!(await onSaveProject(await prepareProjectPages(activeProject, source)))) {
-          source.cleanup();
-          return;
+
+        // Restore missing preview images for completed pages without losing translations
+        const pages = [...activeProject.pages];
+        let changed = false;
+        for (let i = 0; i < pages.length; i++) {
+          const pg = pages[i];
+          if (
+            pg.status === "done" &&
+            !pg.imageDataUrl &&
+            (pg.extractionMode === "ocr_vision" || (source.pdfDoc && source.totalPages <= 35))
+          ) {
+            const payload = await extractSinglePagePayload(
+              source,
+              pg.pageNumber,
+              pg.extractionMode === "ocr_vision",
+              { includePdfPreview: true }
+            );
+            if (payload.previewDataUrl) {
+              pages[i] = { ...pg, imageDataUrl: payload.previewDataUrl };
+              changed = true;
+            }
+          }
         }
+
+        if (changed) {
+          const updated = { ...activeProject, pages, updatedAt: Date.now() };
+          if (!(await onSaveProject(updated))) {
+            source.cleanup();
+            return;
+          }
+        }
+
         sourcesRef.current.get(activeProject.id)?.cleanup();
         sourcesRef.current.set(activeProject.id, source);
       } catch (error) {
@@ -371,10 +768,12 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   ) => {
     if (!activeProject) return;
     setExportError(null);
-    const donePages = translatedPages.map((page) => ({
-      ...page,
-      segments: page.segments.filter(isExportable),
-    })).filter((page) => page.segments.length > 0);
+    const donePages = translatedPages
+      .map((page) => ({
+        ...page,
+        segments: page.segments.filter(isExportable),
+      }))
+      .filter((page) => page.segments.length > 0);
     const exportProject = { ...activeProject, pages: donePages };
     if (donePages.length === 0) return;
 
@@ -391,7 +790,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     }
 
     if (format === "pdf") {
-      setExportStatus("Montando PDF traduzido...");
+      setExportStatus("Montando PDF traduzido (preservando diagramação e imagens)...");
       try {
         const source = sourcesRef.current.get(activeProject.id);
         await exportTranslatedPdf(exportProject, source, (cur, tot) => {
@@ -432,7 +831,10 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           pages: donePages.map((p) => ({
             pageNumber: p.pageNumber,
             extractionMode: p.extractionMode,
-            segments: p.segments.map((segment) => ({ ...segment, translatedText: getDisplayTranslation(segment) })),
+            segments: p.segments.map((segment) => ({
+              ...segment,
+              translatedText: getDisplayTranslation(segment),
+            })),
           })),
         },
         null,
@@ -475,7 +877,10 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     try {
       const pngUrl = await renderTranslatedImageOverlay(page.imageDataUrl, page.segments);
       const response = await fetch(pngUrl);
-      await downloadFile(await response.blob(), `${activeProject?.title || "pagina"}-pag-${page.pageNumber}-traduzida.png`);
+      await downloadFile(
+        await response.blob(),
+        `${activeProject?.title || "pagina"}-pag-${page.pageNumber}-traduzida.png`
+      );
     } catch {
       setExportError("Falha ao exportar a imagem.");
     } finally {
@@ -488,6 +893,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     return activeProject.pages.find((p) => p.pageNumber === selectedPageNum) || null;
   }, [activeProject, selectedPageNum]);
 
+  const isRunningThisProject = Boolean(activeProject && runningProjectId === activeProject.id);
   const hasSourceAttached = activeProject ? sourcesRef.current.has(activeProject.id) : false;
   const rangeTotal = activeProject
     ? Math.max(1, activeProject.endPage - activeProject.startPage + 1)
@@ -500,20 +906,65 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           p.status === "done"
       ).length
     : 0;
-  const translatedPages = activeProject?.pages.filter((page) =>
-    page.status === "done" && page.segments.some((segment) => getDisplayTranslation(segment).trim())
-  ) ?? [];
-  const segmentCount = activeProject?.pages.reduce((total, page) => total + page.segments.length, 0) ?? 0;
-  const approvedCount = translatedPages.reduce((total, page) => total + page.segments.filter(
-    (segment) => segment.reviewStatus === "approved" && getDisplayTranslation(segment).trim()
-  ).length, 0);
-  const isExportable = (segment: TranslatedSegment) =>
-    Boolean(getDisplayTranslation(segment).trim()) && (exportPartial || segment.reviewStatus === "approved");
-  const exportDisabled = Boolean(exportStatus) || !translatedPages.some((page) => page.segments.some(isExportable));
-  const missingOriginal = activeProject?.pages.some((page) =>
-    page.status === "done" && page.extractionMode === "ocr_vision" && !page.imageDataUrl
+  const rangeTranslatedPages = activeProject
+    ? activeProject.pages.filter(
+        (p) =>
+          p.pageNumber >= activeProject.startPage &&
+          p.pageNumber <= activeProject.endPage &&
+          p.status === "done" &&
+          (p.segments.length === 0 ||
+            p.segments.some((s) => Boolean(getDisplayTranslation(s).trim())))
+      ).length
+    : 0;
+  const hasUntranslatedPagesInRange = activeProject
+    ? activeProject.pages.some(
+        (p) =>
+          p.pageNumber >= activeProject.startPage &&
+          p.pageNumber <= activeProject.endPage &&
+          (p.status !== "done" ||
+            (p.segments.length > 0 &&
+              p.segments.every((s) => !getDisplayTranslation(s).trim())))
+      )
+    : false;
+
+  const translatedPages =
+    activeProject?.pages.filter(
+      (page) =>
+        page.status === "done" &&
+        page.segments.some((segment) => getDisplayTranslation(segment).trim())
+    ) ?? [];
+  const segmentCount =
+    activeProject?.pages.reduce((total, page) => total + page.segments.length, 0) ?? 0;
+  const translatedSegmentCount = translatedPages.reduce(
+    (total, page) =>
+      total + page.segments.filter((segment) => getDisplayTranslation(segment).trim()).length,
+    0
   );
-  const hasImageOverlay = currentPage?.segments.some((segment) => segment.box2d);
+  const approvedCount = translatedPages.reduce(
+    (total, page) =>
+      total +
+      page.segments.filter(
+        (segment) => segment.reviewStatus === "approved" && getDisplayTranslation(segment).trim()
+      ).length,
+    0
+  );
+  const isExportable = (segment: TranslatedSegment) =>
+    Boolean(getDisplayTranslation(segment).trim()) &&
+    (exportPartial || segment.reviewStatus === "approved");
+  const exportDisabled =
+    Boolean(exportStatus) ||
+    isRunningThisProject ||
+    !translatedPages.some((page) => page.segments.some(isExportable));
+  const missingOriginalVisual = activeProject?.pages.some(
+    (page) =>
+      page.status === "done" &&
+      (page.extractionMode === "ocr_vision" ||
+        activeProject.kind === "pdf_auto" ||
+        activeProject.kind === "pdf_scan") &&
+      !page.imageDataUrl
+  );
+  const hasImageOverlay = currentPage?.segments.some((segment) => Boolean(segment.box2d));
+  const progressPercent = Math.round((rangeTranslatedPages / rangeTotal) * 100);
 
   return (
     <div className="space-y-6">
@@ -544,7 +995,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             </div>
           ) : (
             <p className="mt-1 text-sm text-slate-600">
-              Envie PDFs escritos ou escaneados como imagem, arquivos Word (.docx), texto corrido ou páginas de mangá. Depois de importar, abra a revisão para digitar as traduções.
+              Envie PDFs escritos, PDFs com OCR ou escaneados, Word (.docx), texto corrido ou mangás. A tradução é feita automaticamente sem IA, preservando a diagramação e imagens originais no PDF traduzido.
             </p>
           )}
         </div>
@@ -645,7 +1096,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                     : "Clique para selecionar ou arraste seu arquivo aqui"}
                 </span>
                 <span className="mt-1 text-xs text-slate-500">
-                  PDF com texto, PDF escaneado, Word (.docx) ou .txt. Ao enviar múltiplas imagens, você organiza a sequência na aba Lote de Mangá.
+                  PDF com texto/OCR, PDF escaneado como imagem, Word (.docx) ou .txt. Ao exportar o PDF, a diagramação e imagens originais são mantidas.
                 </span>
                 <input
                   type="file"
@@ -688,7 +1139,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                   className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
                 />
                 <span>
-                  Abrir todas as páginas do PDF como imagens para tradução manual
+                  Forçar OCR local em todas as páginas do PDF (use quando o PDF estiver escaneado ou com camada OCR quebrada)
                 </span>
               </label>
             </div>
@@ -731,7 +1182,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           )}
 
           {/* Import settings */}
-          <div className="grid grid-cols-1 gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2 lg:grid-cols-4">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-700">
                 Idioma de origem
@@ -743,10 +1194,13 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
               >
                 {SOURCE_LANGUAGE_OPTIONS.map((l) => (
                   <option key={l.code} value={l.code}>
-                    {l.code === "auto" ? "Não informado" : l.label}
+                    {l.label}
                   </option>
                 ))}
               </select>
+              <p className="mt-1 text-[11px] text-slate-400">
+                Para scans em Japonês, Chinês, Coreano ou Russo, selecione o idioma acima para OCR mais preciso.
+              </p>
             </div>
 
             <div>
@@ -763,6 +1217,21 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                     {l.label} ({l.nativeName})
                   </option>
                 ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                Cadência por página
+              </label>
+              <select
+                value={cadence}
+                onChange={(e) => setCadence(e.target.value as CadenceMode)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-none"
+              >
+                <option value="conservative">Conservador (arquivos 100+ pág.)</option>
+                <option value="balanced">Equilibrado (recomendado)</option>
+                <option value="fast">Rápido (documentos curtos)</option>
               </select>
             </div>
 
@@ -801,20 +1270,29 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-3 border-t border-slate-100 pt-4">
+          <div className="flex flex-col-reverse items-stretch justify-end gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
+            <button
+              type="button"
+              disabled={loadingFile}
+              onClick={() => void startImportWorkflow("manual")}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <span>Importar para tradução manual</span>
+            </button>
             <button
               type="submit"
               disabled={loadingFile}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-3 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50 sm:w-auto"
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
             >
               {loadingFile ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Preparando páginas...</span>
+                  <span>Preparando arquivo...</span>
                 </>
               ) : (
                 <>
-                  <span>Importar para tradução manual</span>
+                  <Play className="h-4 w-4" />
+                  <span>Traduzir automaticamente (sem IA)</span>
                 </>
               )}
             </button>
@@ -825,11 +1303,112 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       {/* Active Project Workspace */}
       {activeProject && !composerOpen && (
         <div className="space-y-5">
-          {/* Project summary */}
+          {/* Project summary & cadenced translation controls */}
           <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-            <p className="text-sm text-slate-700">
-              {rangeDone} / {rangeTotal} páginas preparadas · intervalo {activeProject.startPage}–{activeProject.endPage}
-            </p>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-slate-800">
+                  {rangeTranslatedPages} / {rangeTotal} páginas traduzidas · intervalo{" "}
+                  {activeProject.startPage}–{activeProject.endPage}
+                  {rangeDone > rangeTranslatedPages
+                    ? ` (${rangeDone} extraídas)`
+                    : ""}
+                </p>
+                {autoProgressNote && isRunningThisProject && (
+                  <p className="inline-flex items-center gap-2 text-xs text-indigo-700">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span>{autoProgressNote}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {isRunningThisProject ? (
+                  <button
+                    type="button"
+                    onClick={handlePauseAutoTranslation}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    <span>Pausar tradução</span>
+                  </button>
+                ) : (
+                  hasUntranslatedPagesInRange && (
+                    <button
+                      type="button"
+                      disabled={Boolean(runningProjectId)}
+                      onClick={() =>
+                        void runCadencedAutoTranslation(
+                          activeProject,
+                          sourcesRef.current.get(activeProject.id)
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>
+                        {rangeTranslatedPages > 0
+                          ? "Retomar tradução automática"
+                          : "Traduzir automaticamente (sem IA)"}
+                      </span>
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            {/* Cadenced Progress Bar */}
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(0, progressPercent))}%` }}
+              />
+            </div>
+
+            {/* Language Confirmation Banner */}
+            {activeProject.status === "awaiting_language" && activeProject.pendingLanguageCheck && (
+              <div className="flex flex-col gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2.5 text-xs text-amber-950">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div>
+                    <p className="font-semibold">
+                      Confirmação de idioma na Página {activeProject.pendingLanguageCheck.pageNumber}
+                    </p>
+                    <p className="mt-0.5 text-amber-900">
+                      Idioma detectado:{" "}
+                      <strong>{activeProject.pendingLanguageCheck.detected.name}</strong> (
+                      {Math.round(activeProject.pendingLanguageCheck.detected.confidence * 100)}%).
+                      Confirme ou ajuste o idioma de origem para continuar a tradução cadenciada.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <select
+                    value={confirmLangChoice}
+                    onChange={(e) =>
+                      setConfirmLangChoice(e.target.value as Exclude<LanguageCode, "auto">)
+                    }
+                    className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                    aria-label="Confirmar idioma de origem"
+                  >
+                    {TARGET_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleConfirmLanguageAndResume(confirmLangChoice)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>Confirmar e continuar</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Translated File Delivery Bar */}
             {translatedPages.length > 0 && (
               <div className="flex flex-col gap-3 border-t border-slate-100 pt-3 sm:flex-row sm:items-center sm:justify-between">
@@ -841,13 +1420,16 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                     </span>
                   ) : (
                     <span>
-                      {approvedCount} de {segmentCount} trechos aprovados.
+                      {translatedSegmentCount} de {segmentCount} trechos traduzidos ·{" "}
+                      {approvedCount} aprovados na revisão.
+                      {(activeProject.kind === "pdf_auto" || activeProject.kind === "pdf_scan") &&
+                        " O PDF mantém diagramação e imagens originais com texto OCR atualizado."}
                     </span>
                   )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 mr-1">
                     <input
                       type="checkbox"
                       checked={exportPartial}
@@ -933,12 +1515,12 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
             {/* Re-attach prompt if loaded from IndexedDB across browser refresh */}
             {!hasSourceAttached &&
-              (activeProject.status !== "completed" || missingOriginal) && (
+              (activeProject.status !== "completed" || missingOriginalVisual) && (
                 <div className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:flex-row sm:items-center sm:justify-between">
                   <p className="text-xs text-slate-600">
                     {activeProject.status === "completed"
-                      ? `Reanexe o original (${activeProject.fileName}) para recuperar as imagens na revisão.`
-                      : `Para importar as páginas restantes, reanexe o arquivo original (${activeProject.fileName}).`}
+                      ? `Reanexe o original (${activeProject.fileName}) para manter diagramação/imagens originais ao exportar ou visualizar.`
+                      : `Para continuar traduzindo as páginas restantes, reanexe o arquivo original (${activeProject.fileName}).`}
                   </p>
                   <label className="cursor-pointer inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0">
                     <FolderOpen className="h-3.5 w-3.5" />
@@ -960,12 +1542,13 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
               )}
 
             {/* Error Banner */}
-            {(reattachError || activeProject.errorMessage) && (
+            {(autoRunError || reattachError || activeProject.errorMessage) && (
               <div className="flex flex-col gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 sm:flex-row sm:items-center sm:justify-between">
-                <span role="alert">{reattachError || activeProject.errorMessage}</span>
+                <span role="alert">
+                  {autoRunError || reattachError || activeProject.errorMessage}
+                </span>
               </div>
             )}
-
           </div>
 
           {/* Page Navigator Toolbar */}
@@ -1016,7 +1599,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
               {currentPage && (
                 <span className="ml-2 text-xs text-slate-500">
                   {currentPage.sourceFileName ? `${currentPage.sourceFileName} · ` : ""}
-                  {currentPage.extractionMode === "ocr_vision" ? "Imagem" : "Texto"}
+                  {currentPage.extractionMode === "ocr_vision" ? "OCR Imagem" : "Texto/OCR PDF"}
                   {activeProject.kind === "manga_image"
                     ? ` · Ordem: ${
                         activeProject.readingDirection === "ltr_comic"
@@ -1059,7 +1642,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                       }`}
                     >
                       <ImageIcon className="h-3.5 w-3.5" />
-                      <span>Sobreposto</span>
+                      <span>Layout traduzido</span>
                     </button>
                   )}
                   <button
@@ -1084,7 +1667,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>{isExportingImage ? "Gerando..." : "Baixar imagem traduzida"}</span>
+                    <span>{isExportingImage ? "Gerando..." : "Baixar página (.png)"}</span>
                   </button>
                 )}
               </div>
@@ -1096,7 +1679,9 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             <div className="rounded-xl border border-slate-200 bg-white p-5">
               {currentPage.status === "pending" && (
                 <div className="py-16 text-center text-sm text-slate-500">
-                  Página {currentPage.pageNumber} ainda não importada ou fora do intervalo selecionado.
+                  {isRunningThisProject
+                    ? `Aguardando tradução cadenciada da Página ${currentPage.pageNumber}...`
+                    : `Página ${currentPage.pageNumber} ainda não traduzida ou fora do intervalo selecionado.`}
                 </div>
               )}
 
@@ -1123,11 +1708,13 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                       : "grid-cols-1"
                   }`}
                 >
-                  {/* Visual Manga / Scan Image Canvas with Interactive Overlays */}
+                  {/* Visual PDF / Manga / Scan Page with Interactive Overlays */}
                   {currentPage.imageDataUrl && imageViewMode !== "text_only" && (
                     <div
                       className={
-                        imageViewMode === "side_by_side" ? "lg:col-span-5" : "max-w-3xl mx-auto w-full"
+                        imageViewMode === "side_by_side"
+                          ? "lg:col-span-5"
+                          : "max-w-3xl mx-auto w-full"
                       }
                     >
                       <div className="relative overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
@@ -1142,6 +1729,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                           if (!seg.box2d || seg.box2d.length < 4) return null;
                           const [ymin, xmin, ymax, xmax] = seg.box2d;
                           const isHovered = hoveredSegmentId === seg.id;
+                          const isDocText = seg.regionType === "document_text";
+                          const displayText = getDisplayTranslation(seg);
                           return (
                             <div
                               key={seg.id}
@@ -1150,19 +1739,21 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                               style={{
                                 top: `${ymin / 10}%`,
                                 left: `${xmin / 10}%`,
-                                width: `${Math.max(8, (xmax - xmin) / 10)}%`,
-                                minHeight: `${Math.max(4, (ymax - ymin) / 10)}%`,
+                                width: `${Math.max(isDocText ? 4 : 8, (xmax - xmin) / 10)}%`,
+                                minHeight: `${Math.max(isDocText ? 2 : 4, (ymax - ymin) / 10)}%`,
                               }}
-                              className={`absolute flex items-center justify-center rounded transition-all ${
+                              className={`absolute flex transition-all overflow-hidden ${
                                 imageViewMode === "overlay"
-                                  ? "border border-slate-900/20 bg-white/95 px-1.5 py-1 text-center text-[11px] font-semibold leading-tight text-slate-900 shadow-sm"
+                                  ? isDocText
+                                    ? "items-start justify-start bg-white/98 px-1 py-0.5 text-left text-[10px] leading-snug text-slate-900"
+                                    : "items-center justify-center rounded border border-slate-900/20 bg-white/95 px-1.5 py-1 text-center text-[11px] font-semibold leading-tight text-slate-900 shadow-sm"
                                   : isHovered
-                                  ? "border-2 border-indigo-600 bg-indigo-500/15"
-                                  : "border border-indigo-400/40 bg-transparent hover:bg-indigo-500/10"
+                                  ? "border-2 border-indigo-600 bg-indigo-500/15 rounded"
+                                  : "border border-indigo-400/40 bg-transparent hover:bg-indigo-500/10 rounded"
                               }`}
-                              title={getDisplayTranslation(seg)}
+                              title={displayText}
                             >
-                              {imageViewMode === "overlay" ? getDisplayTranslation(seg) : null}
+                              {imageViewMode === "overlay" ? displayText : null}
                             </div>
                           );
                         })}
@@ -1186,6 +1777,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                           highlightLocation.pageNumber === currentPage.pageNumber &&
                           highlightLocation.paragraphIndex === seg.paragraphIndex;
 
+                        const translatedValue = getDisplayTranslation(seg);
+
                         return (
                           <div
                             key={seg.id}
@@ -1205,7 +1798,11 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                                 {seg.readingOrder ? `Leitura #${seg.readingOrder} · ` : ""}
                                 Página {seg.pageNumber} · Parágrafo {seg.paragraphIndex} · Linhas{" "}
                                 {seg.lineRange}
-                                {seg.regionType ? ` · ${seg.regionType}` : ""}
+                                {seg.regionType === "document_text"
+                                  ? " · layout PDF"
+                                  : seg.regionType
+                                  ? ` · ${seg.regionType}`
+                                  : ""}
                               </span>
 
                               <button
@@ -1246,7 +1843,11 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                                 {seg.originalText}
                               </div>
                               <div className="text-sm font-medium leading-relaxed text-slate-900">
-                                {getDisplayTranslation(seg)}
+                                {translatedValue || (
+                                  <span className="font-normal italic text-slate-400">
+                                    Aguardando tradução...
+                                  </span>
+                                )}
                               </div>
                             </div>
 

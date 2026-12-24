@@ -5,37 +5,124 @@ function wrapCanvasText(
   text: string,
   maxWidth: number
 ): string[] {
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length === 0) return [text];
-
+  const paragraphs = text.split("\n");
   const lines: string[] = [];
-  let currentLine = "";
 
-  for (const word of words) {
-    const test = currentLine ? `${currentLine} ${word}` : word;
-    if (ctx.measureText(test).width <= maxWidth) {
-      currentLine = test;
-    } else {
-      if (currentLine) lines.push(currentLine);
-      // Handle ultra-long unspaced tokens (CJK or long words)
-      if (ctx.measureText(word).width > maxWidth) {
-        let partial = "";
-        for (const ch of word) {
-          if (ctx.measureText(partial + ch).width > maxWidth && partial) {
-            lines.push(partial);
-            partial = ch;
-          } else {
-            partial += ch;
-          }
-        }
-        currentLine = partial;
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      if (lines.length > 0) lines.push("");
+      continue;
+    }
+
+    const tokens = trimmed.split(/(\s+)/);
+    let currentLine = "";
+
+    for (const token of tokens) {
+      const test = currentLine + token;
+      if (ctx.measureText(test).width <= maxWidth) {
+        currentLine = test;
       } else {
-        currentLine = word;
+        if (currentLine.trim()) lines.push(currentLine.trimEnd());
+        const cleanToken = token.trimStart();
+        if (ctx.measureText(cleanToken).width > maxWidth) {
+          let partial = "";
+          for (const ch of cleanToken) {
+            if (ctx.measureText(partial + ch).width > maxWidth && partial) {
+              lines.push(partial);
+              partial = ch;
+            } else {
+              partial += ch;
+            }
+          }
+          currentLine = partial;
+        } else {
+          currentLine = cleanToken;
+        }
       }
     }
+    if (currentLine.trim()) lines.push(currentLine.trimEnd());
   }
-  if (currentLine) lines.push(currentLine);
-  return lines;
+
+  return lines.length > 0 ? lines : [text];
+}
+
+function estimateOriginalLineCount(lineRange?: string): number {
+  if (!lineRange) return 1;
+  const parts = lineRange.split("-").map((n) => parseInt(n.trim(), 10));
+  if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+    return Math.max(1, parts[1] - parts[0] + 1);
+  }
+  return 1;
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 255;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function sampleLocalBackground(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  canvasW: number,
+  canvasH: number
+): { fillCss: string; inkCss: string } {
+  const pad = 3;
+  const sx = Math.max(0, Math.floor(x - pad));
+  const sy = Math.max(0, Math.floor(y - pad));
+  const sw = Math.min(canvasW - sx, Math.ceil(w + pad * 2));
+  const sh = Math.min(canvasH - sy, Math.ceil(h + pad * 2));
+
+  if (sw <= 2 || sh <= 2) {
+    return { fillCss: "#FFFFFF", inkCss: "#0F172A" };
+  }
+
+  try {
+    const imgData = ctx.getImageData(sx, sy, sw, sh).data;
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+
+    const pushPixel = (px: number, py: number) => {
+      const idx = (py * sw + px) * 4;
+      rs.push(imgData[idx]);
+      gs.push(imgData[idx + 1]);
+      bs.push(imgData[idx + 2]);
+    };
+
+    const stepX = Math.max(1, Math.floor(sw / 24));
+    const stepY = Math.max(1, Math.floor(sh / 24));
+
+    // Sample perimeter pixels around the text box (avoids text ink inside)
+    for (let px = 0; px < sw; px += stepX) {
+      pushPixel(px, 0);
+      pushPixel(px, Math.min(sh - 1, 1));
+      pushPixel(px, sh - 1);
+      pushPixel(px, Math.max(0, sh - 2));
+    }
+    for (let py = 0; py < sh; py += stepY) {
+      pushPixel(0, py);
+      pushPixel(Math.min(sw - 1, 1), py);
+      pushPixel(sw - 1, py);
+      pushPixel(Math.max(0, sw - 2), py);
+    }
+
+    const r = median(rs);
+    const g = median(gs);
+    const b = median(bs);
+    const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+
+    return {
+      fillCss: `rgb(${r}, ${g}, ${b})`,
+      inkCss: luminance > 142 ? "#0F172A" : "#F8FAFC",
+    };
+  } catch {
+    return { fillCss: "#FFFFFF", inkCss: "#0F172A" };
+  }
 }
 
 export async function renderTranslatedImageOverlay(
@@ -54,27 +141,100 @@ export async function renderTranslatedImageOverlay(
   const canvas = document.createElement("canvas");
   canvas.width = img.naturalWidth || img.width;
   canvas.height = img.naturalHeight || img.height;
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("Canvas indisponível.");
 
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
   for (const seg of segments) {
     if (!seg.box2d || seg.box2d.length < 4) continue;
+
+    const textToDraw = (
+      seg.editedTranslation !== undefined ? seg.editedTranslation : seg.translatedText
+    ).trim();
+    if (!textToDraw) continue;
+
     const [ymin, xmin, ymax, xmax] = seg.box2d;
-    const x = Math.max(4, (xmin / 1000) * canvas.width);
-    const y = Math.max(4, (ymin / 1000) * canvas.height);
-    const w = Math.max(70, ((xmax - xmin) / 1000) * canvas.width);
-    const h = Math.max(36, ((ymax - ymin) / 1000) * canvas.height);
+    const rawX = (xmin / 1000) * canvas.width;
+    const rawY = (ymin / 1000) * canvas.height;
+    const rawW = ((xmax - xmin) / 1000) * canvas.width;
+    const rawH = ((ymax - ymin) / 1000) * canvas.height;
+
+    const isDocumentText = seg.regionType === "document_text";
+
+    if (isDocumentText) {
+      // Seamless layout-preserving text replacement for PDFs and scanned documents
+      const padEraseX = Math.max(2, Math.round(canvas.width * 0.0025));
+      const padEraseY = Math.max(2, Math.round(canvas.height * 0.002));
+      const x = Math.max(0, rawX - padEraseX);
+      const y = Math.max(0, rawY - padEraseY);
+      const w = Math.min(canvas.width - x, Math.max(24, rawW + padEraseX * 2));
+      const h = Math.min(canvas.height - y, Math.max(14, rawH + padEraseY * 2));
+
+      const { fillCss, inkCss } = sampleLocalBackground(
+        ctx,
+        rawX,
+        rawY,
+        Math.max(16, rawW),
+        Math.max(12, rawH),
+        canvas.width,
+        canvas.height
+      );
+
+      // Erase original text region with exact local page/panel background
+      ctx.save();
+      ctx.fillStyle = fillCss;
+      ctx.fillRect(x, y, w, h);
+
+      const origLines = estimateOriginalLineCount(seg.lineRange);
+      const estimatedLineH = Math.max(11, rawH / origLines);
+      let fontSize = Math.max(9, Math.min(46, Math.round(estimatedLineH * 0.78)));
+      const innerW = Math.max(20, w - 4);
+      const maxAllowedH = h + Math.max(4, estimatedLineH * 0.25);
+
+      const isHeadingLike = origLines === 1 && fontSize >= 18 && textToDraw.length <= 90;
+      const fontWeight = isHeadingLike ? "600" : "400";
+
+      let lines: string[] = [];
+      while (fontSize >= 9) {
+        ctx.font = `${fontWeight} ${fontSize}px "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        lines = wrapCanvasText(ctx, textToDraw, innerW);
+        const totalH = lines.length * (fontSize * 1.22);
+        if (totalH <= maxAllowedH || fontSize === 9) break;
+        fontSize -= 1;
+      }
+
+      const lineHeight = Math.max(10, Math.round(fontSize * 1.2));
+      const totalTextH = lines.length * lineHeight;
+
+      // If translated text still slightly exceeds original box height, expand erase background carefully
+      if (totalTextH > h) {
+        ctx.fillStyle = fillCss;
+        ctx.fillRect(x, y, w, Math.min(canvas.height - y, totalTextH + 4));
+      }
+
+      ctx.fillStyle = inkCss;
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+
+      const startY = y + Math.max(1, (Math.max(h, totalTextH) - totalTextH) / 2);
+      lines.forEach((line, idx) => {
+        ctx.fillText(line, x + 2, startY + idx * lineHeight);
+      });
+      ctx.restore();
+      continue;
+    }
+
+    // Manga speech bubbles / narration boxes / custom drawn regions
+    const x = Math.max(4, rawX);
+    const y = Math.max(4, rawY);
+    const w = Math.max(70, rawW);
+    const h = Math.max(36, rawH);
 
     const isBubble = seg.regionType === "dialogue_bubble" || seg.regionType === "narration_box";
     const padX = Math.max(8, Math.round(w * 0.08));
     const padY = Math.max(6, Math.round(h * 0.08));
 
-    const textToDraw =
-      seg.editedTranslation !== undefined ? seg.editedTranslation : seg.translatedText;
-
-    // Fit font size inside the detected box
     let fontSize = Math.max(12, Math.min(24, Math.round(Math.min(w, h) * 0.16)));
     let lines: string[] = [];
     while (fontSize >= 10) {

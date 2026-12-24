@@ -3,9 +3,18 @@ import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { jsPDF } from "jspdf";
 import JSZip from "jszip";
 import { renderTranslatedImageOverlay } from "./canvasExport";
-import { fileToOptimizedJpegDataUrl, type LoadedDocumentSource } from "./documentEngine";
+import {
+  fileToOptimizedJpegDataUrl,
+  renderPdfPageToDataUrl,
+  type LoadedDocumentSource,
+} from "./documentEngine";
 import { getDisplayTranslation } from "./reviewEngine";
-import { getLanguageLabel, type TranslatedPage, type TranslationProject } from "../types/translation";
+import {
+  getLanguageLabel,
+  type TranslatedPage,
+  type TranslatedSegment,
+  type TranslationProject,
+} from "../types/translation";
 
 function sanitizeFilename(name: string): string {
   return (name || "documento")
@@ -29,39 +38,24 @@ async function getRawPageVisualDataUrl(
   page: TranslatedPage,
   source?: LoadedDocumentSource
 ): Promise<string | null> {
-  if (page.imageDataUrl) return page.imageDataUrl;
-  if (!source) return null;
-
-  if (source.kind === "manga_image" && source.imageFiles) {
-    const file = source.imageFiles[page.pageNumber - 1];
-    if (!file) return null;
-    return fileToOptimizedJpegDataUrl(file, 1800, 0.9);
-  }
-
-  if (source.pdfDoc) {
+  // Prefer rendering fresh high-DPI page directly from the live PDF source when available
+  if (source?.pdfDoc) {
     const pdfPage = await source.pdfDoc.getPage(page.pageNumber);
     try {
-      const baseViewport = pdfPage.getViewport({ scale: 1 });
-      const scale = Math.min(2.0, Math.max(1.2, 1500 / Math.max(baseViewport.width, baseViewport.height)));
-      const viewport = pdfPage.getViewport({ scale });
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(viewport.width);
-      canvas.height = Math.round(viewport.height);
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return null;
-
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await pdfPage.render({ canvasContext: ctx, viewport, canvas }).promise;
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
-      canvas.width = 0;
-      canvas.height = 0;
-      return dataUrl;
+      return await renderPdfPageToDataUrl(pdfPage, 1800, 0.9);
     } finally {
       pdfPage.cleanup();
     }
   }
 
+  if (source?.kind === "manga_image" && source.imageFiles) {
+    const file = source.imageFiles[page.pageNumber - 1];
+    if (file) {
+      return fileToOptimizedJpegDataUrl(file, 1800, 0.9);
+    }
+  }
+
+  if (page.imageDataUrl) return page.imageDataUrl;
   return null;
 }
 
@@ -79,7 +73,6 @@ function wrapTextForCanvas(
       continue;
     }
     let currentLine = "";
-    // Split preserving spaces so both CJK (no spaces) and Latin/Cyrillic wrap cleanly
     const tokens = para.split(/(\s+)/);
     for (const token of tokens) {
       const test = currentLine + token;
@@ -88,7 +81,6 @@ function wrapTextForCanvas(
       } else {
         if (currentLine.trim()) allLines.push(currentLine.trimEnd());
         if (ctx.measureText(token.trim()).width > maxWidth) {
-          // Character-level wrap for CJK or ultra-long words
           let partial = "";
           for (const ch of token.trimStart()) {
             if (ctx.measureText(partial + ch).width > maxWidth && partial) {
@@ -135,7 +127,6 @@ function renderTextPageToDataUrls(
     ctx.fillStyle = "#FFFFFF";
     ctx.fillRect(0, 0, PAGE_W, PAGE_H);
 
-    // Subtle header
     ctx.fillStyle = "#64748B";
     ctx.font = '500 20px "DM Sans", sans-serif';
     ctx.textBaseline = "top";
@@ -182,7 +173,7 @@ function renderTextPageToDataUrls(
       cursorY += lineHeight;
     }
 
-    cursorY += 22; // Paragraph gap
+    cursorY += 22;
   }
 
   finalizeSheet();
@@ -260,7 +251,10 @@ function appendSearchablePage(pdf: jsPDF, page: TranslatedPage): void {
   y += 30;
 
   for (const segment of page.segments) {
-    const lines = pdf.splitTextToSize(getDisplayTranslation(segment), pdf.internal.pageSize.getWidth() - 84) as string[];
+    const lines = pdf.splitTextToSize(
+      getDisplayTranslation(segment),
+      pdf.internal.pageSize.getWidth() - 84
+    ) as string[];
     for (const line of lines) {
       if (y > pdf.internal.pageSize.getHeight() - 48) {
         pdf.addPage("a4", "portrait");
@@ -270,6 +264,45 @@ function appendSearchablePage(pdf: jsPDF, page: TranslatedPage): void {
       y += 17;
     }
     y += 12;
+  }
+}
+
+function isLatin1Safe(text: string): boolean {
+  return /^[\x09\x0A\x0D\x20-\x7E\xA0-\xFF]*$/.test(text);
+}
+
+/**
+ * Embeds an invisible searchable OCR text layer on top of the visual PDF page
+ * at each segment's exact box2d coordinates, so the exported PDF preserves
+ * original layout/images AND exposes updated searchable translated OCR text.
+ */
+function embedInvisibleOcrLayer(
+  pdf: jsPDF,
+  segments: TranslatedSegment[],
+  ptW: number,
+  ptH: number
+): void {
+  for (const seg of segments) {
+    const text = getDisplayTranslation(seg).trim();
+    if (!text || !isLatin1Safe(text)) continue;
+
+    if (seg.box2d && seg.box2d.length >= 4) {
+      const [ymin, xmin, ymax, xmax] = seg.box2d;
+      const boxX = Math.max(4, (xmin / 1000) * ptW);
+      const boxY = Math.max(8, (ymin / 1000) * ptH);
+      const boxW = Math.max(24, ((xmax - xmin) / 1000) * ptW);
+      const boxH = Math.max(10, ((ymax - ymin) / 1000) * ptH);
+
+      const fontSize = Math.max(7, Math.min(18, Math.round(boxH * 0.55)));
+      pdf.setFontSize(fontSize);
+      const lines = pdf.splitTextToSize(text, boxW) as string[];
+      const lineStep = Math.max(8, Math.min(fontSize * 1.15, boxH / Math.max(1, lines.length)));
+
+      lines.forEach((line, idx) => {
+        const baselineY = Math.min(ptH - 4, boxY + fontSize + idx * lineStep);
+        pdf.text(line, boxX, baselineY, { renderingMode: "invisible" });
+      });
+    }
   }
 }
 
@@ -289,34 +322,64 @@ export async function exportTranslatedPdf(
     const page = donePages[i];
     onProgress?.(i + 1, donePages.length);
 
-    const searchable = !page.segments.some((segment) => segment.box2d) &&
-      page.segments.every((segment) => /^[\x09\x0A\x0D\x20-\x7E\xA0-\xFF]*$/.test(getDisplayTranslation(segment)));
+    const hasPositionedRegions = page.segments.some((segment) => Boolean(segment.box2d));
+    const rawVisualUrl = hasPositionedRegions
+      ? await getRawPageVisualDataUrl(page, source)
+      : null;
+
+    // Layout-preserving PDF / Scanned PDF / Manga path:
+    // Keeps original images, diagrams, tables, and colors while replacing text in-place
+    // AND embeds an updated invisible OCR text layer for search & copy.
+    if (rawVisualUrl) {
+      const composited = await renderTranslatedImageOverlay(
+        rawVisualUrl,
+        page.segments,
+        "image/jpeg",
+        0.91
+      );
+
+      const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve({ w: img.naturalWidth || 1240, h: img.naturalHeight || 1754 });
+        img.onerror = () => reject(new Error("Falha ao medir página para PDF."));
+        img.src = composited;
+      });
+
+      const orientation = dims.w > dims.h ? "landscape" : "portrait";
+      const ptW = Math.round(dims.w * 0.48);
+      const ptH = Math.round(dims.h * 0.48);
+
+      if (!pdf) {
+        pdf = new jsPDF({
+          orientation,
+          unit: "pt",
+          format: [ptW, ptH],
+          compress: true,
+        });
+      } else {
+        pdf.addPage([ptW, ptH], orientation);
+      }
+
+      pdf.addImage(composited, "JPEG", 0, 0, ptW, ptH, undefined, "FAST");
+      embedInvisibleOcrLayer(pdf, page.segments, ptW, ptH);
+
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      continue;
+    }
+
+    // Pure text documents (.docx / pasted text / PDFs without visual source attached)
+    const searchable = page.segments.every((segment) =>
+      isLatin1Safe(getDisplayTranslation(segment))
+    );
     if (searchable) {
       if (pdf) pdf.addPage("a4", "portrait");
       else pdf = new jsPDF({ unit: "pt", format: "a4", compress: true });
       appendSearchablePage(pdf, page);
+      await new Promise((resolve) => setTimeout(resolve, 0));
       continue;
     }
 
-    let sheetDataUrls: string[] = [];
-
-    if (page.segments.some((segment) => segment.box2d)) {
-      const rawUrl = await getRawPageVisualDataUrl(page, source);
-      if (rawUrl) {
-        const composited = await renderTranslatedImageOverlay(
-          rawUrl,
-          page.segments,
-          "image/jpeg",
-          0.9
-        );
-        sheetDataUrls = [composited];
-      }
-    }
-
-    if (sheetDataUrls.length === 0) {
-      sheetDataUrls = renderTextPageToDataUrls(project.title, page);
-    }
-
+    const sheetDataUrls = renderTextPageToDataUrls(project.title, page);
     for (const dataUrl of sheetDataUrls) {
       const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
         const img = new Image();
@@ -326,7 +389,6 @@ export async function exportTranslatedPdf(
       });
 
       const orientation = dims.w > dims.h ? "landscape" : "portrait";
-      // Convert pixels at ~150dpi to pt (72/150 = 0.48)
       const ptW = Math.round(dims.w * 0.48);
       const ptH = Math.round(dims.h * 0.48);
 
@@ -344,7 +406,6 @@ export async function exportTranslatedPdf(
       pdf.addImage(dataUrl, "JPEG", 0, 0, ptW, ptH, undefined, "FAST");
     }
 
-    // Yield briefly so UI remains responsive on large batches
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 
