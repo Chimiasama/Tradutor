@@ -10,6 +10,7 @@ import {
   Download,
   Edit3,
   Flag,
+  ImageOff,
   Languages,
   Search,
 } from "lucide-react";
@@ -85,7 +86,10 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   onGoToDocuments,
 }) => {
   const translatedProjects = useMemo(
-    () => projects.filter((p) => p.pages.some((pg) => pg.status === "done" && pg.segments.length > 0)),
+    () =>
+      projects.filter((p) =>
+        p.pages.some((pg) => pg.status === "done" && !pg.illustrationOnly && pg.segments.length > 0)
+      ),
     [projects]
   );
 
@@ -172,7 +176,7 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
     }> = [];
 
     for (const page of activeProject.pages) {
-      if (page.status !== "done") continue;
+      if (page.status !== "done" || page.illustrationOnly) continue;
       for (const seg of page.segments) {
         list.push({
           segment: {
@@ -197,7 +201,7 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   // Language summary across pages
   const languageSummary = useMemo(() => {
     if (!activeProject) return null;
-    const donePages = activeProject.pages.filter((p) => p.status === "done");
+    const donePages = activeProject.pages.filter((p) => p.status === "done" && !p.illustrationOnly);
     const uncertainPages = donePages.filter(
       (p) => p.detectedLanguage?.needsConfirmation && !p.languageConfirmedByUser
     );
@@ -278,6 +282,28 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
     const label = getLanguageLabel(selectedLangOverride);
     const updated = confirmLanguageForProject(activeProject, selectedLangOverride, label);
     onSaveProject(updated);
+  };
+
+  const handleToggleIllustrationOnlyPage = async (pageNum: number, nextValue: boolean) => {
+    if (!activeProject) return;
+    const updatedPages = activeProject.pages.map((p) => {
+      if (p.pageNumber !== pageNum) return p;
+      return {
+        ...p,
+        illustrationOnly: nextValue,
+        status: nextValue ? ("done" as const) : p.segments.length > 0 ? ("done" as const) : ("pending" as const),
+        errorMessage: undefined,
+      };
+    });
+    const updated: TranslationProject = {
+      ...activeProject,
+      pages: updatedPages,
+      processedPages: updatedPages.filter((p) => p.status === "done").length,
+      updatedAt: Date.now(),
+    };
+    if (await onSaveProject(updated)) {
+      if (nextValue && pageFilter === pageNum) setPageFilter("all");
+    }
   };
 
   const handleSubmitFlag = async (segment: TranslatedSegment) => {
@@ -446,7 +472,10 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   }
 
   const availablePages = activeProject.pages
-    .filter((p) => p.status === "done")
+    .filter((p) => p.status === "done" && !p.illustrationOnly)
+    .map((p) => p.pageNumber);
+  const illustrationPages = activeProject.pages
+    .filter((p) => p.illustrationOnly)
     .map((p) => p.pageNumber);
 
   return (
@@ -645,6 +674,17 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                 ))}
               </select>
 
+              {pageFilter !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleIllustrationOnlyPage(pageFilter, true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+                >
+                  <ImageOff className="h-3.5 w-3.5" />
+                  <span>Pág. {pageFilter}: só desenho</span>
+                </button>
+              )}
+
               <div className="relative min-w-[220px]">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                 <input
@@ -657,6 +697,24 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
               </div>
             </div>
           </div>
+
+          {illustrationPages.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/60 px-3.5 py-2 text-xs text-amber-950">
+              <ImageOff className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+              <span>Páginas ignoradas (somente desenho):</span>
+              {illustrationPages.map((pg) => (
+                <button
+                  key={pg}
+                  type="button"
+                  onClick={() => void handleToggleIllustrationOnlyPage(pg, false)}
+                  className="rounded border border-amber-300 bg-white px-2 py-0.5 font-mono tabular-nums text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+                  title={`Restaurar tradução da página ${pg}`}
+                >
+                  Pág. {pg} ×
+                </button>
+              ))}
+            </div>
+          )}
 
           {filteredSegments.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center text-sm text-slate-500">

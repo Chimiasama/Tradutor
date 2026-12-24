@@ -6,6 +6,7 @@ import {
   Camera,
   FolderUp,
   GripVertical,
+  ImageOff,
   ImagePlus,
   Sparkles,
   Trash2,
@@ -23,6 +24,7 @@ export interface QueuedMangaPage {
   id: string;
   file: File;
   previewUrl: string;
+  illustrationOnly?: boolean;
 }
 
 interface MangaBatchImporterProps {
@@ -112,6 +114,12 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
       if (target) URL.revokeObjectURL(target.previewUrl);
       return prev.filter((p) => p.id !== id);
     });
+  };
+
+  const handleToggleIllustrationOnly = (id: string) => {
+    onPagesChange((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, illustrationOnly: !p.illustrationOnly } : p))
+    );
   };
 
   const handleMovePage = (fromIndex: number, toIndex: number) => {
@@ -364,42 +372,64 @@ export const MangaBatchImporter: React.FC<MangaBatchImporterProps> = ({
                     </button>
                   </div>
 
-                  <div className="aspect-[3/4] w-full overflow-hidden bg-slate-100">
+                  <div className="relative aspect-[3/4] w-full overflow-hidden bg-slate-100">
                     <img
                       src={item.previewUrl}
                       alt={item.file.name}
                       referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover"
+                      className={`h-full w-full object-cover transition-opacity ${
+                        item.illustrationOnly ? "opacity-75" : ""
+                      }`}
                     />
+                    {item.illustrationOnly && (
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-slate-900/80 px-2 py-1 text-center text-[10px] font-medium text-white">
+                        Só desenho (sem tradução)
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-1 border-t border-slate-100 px-2 py-1.5">
-                    <span
-                      className="truncate text-[11px] text-slate-600"
-                      title={item.file.name}
-                    >
-                      {item.file.name}
-                    </span>
-                    <div className="flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={idx === 0}
-                        onClick={() => handleMovePage(idx, idx - 1)}
-                        className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                        aria-label={`Mover página ${idx + 1} para antes`}
+                  <div className="space-y-1 border-t border-slate-100 px-2 py-1.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <span
+                        className="truncate text-[11px] text-slate-600"
+                        title={item.file.name}
                       >
-                        <ArrowLeft className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={idx === pages.length - 1}
-                        onClick={() => handleMovePage(idx, idx + 1)}
-                        className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
-                        aria-label={`Mover página ${idx + 1} para depois`}
-                      >
-                        <ArrowRight className="h-3 w-3" />
-                      </button>
+                        {item.file.name}
+                      </span>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => handleMovePage(idx, idx - 1)}
+                          className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                          aria-label={`Mover página ${idx + 1} para antes`}
+                        >
+                          <ArrowLeft className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === pages.length - 1}
+                          onClick={() => handleMovePage(idx, idx + 1)}
+                          className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                          aria-label={`Mover página ${idx + 1} para depois`}
+                        >
+                          <ArrowRight className="h-3 w-3" />
+                        </button>
+                      </div>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleToggleIllustrationOnly(item.id)}
+                      className={`flex w-full items-center justify-center gap-1 rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                        item.illustrationOnly
+                          ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      <ImageOff className="h-3 w-3" />
+                      <span>{item.illustrationOnly ? "Permitir tradução" : "Só desenho"}</span>
+                    </button>
                   </div>
                 </div>
               );

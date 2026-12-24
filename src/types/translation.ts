@@ -115,6 +115,7 @@ export interface TranslatedPage {
   pageSummary?: string;
   errorMessage?: string;
   imageDataUrl?: string;
+  illustrationOnly?: boolean;
 }
 
 export interface TranslationProject {

@@ -32,6 +32,7 @@ const page = z.object({
   languageConfirmedByUser: z.boolean().optional(), segments: z.array(segment),
   pageSummary: optionalText, errorMessage: optionalText,
   imageDataUrl: z.string().regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/).optional(),
+  illustrationOnly: z.boolean().optional(),
 });
 const project = z.object({
   id, title: text, fileName: text, fileSizeBytes: count,

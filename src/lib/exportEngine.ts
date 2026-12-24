@@ -183,7 +183,7 @@ function renderTextPageToDataUrls(
 }
 
 export async function exportTranslatedDocx(project: TranslationProject): Promise<void> {
-  const donePages = project.pages.filter((p) => p.status === "done");
+  const donePages = project.pages.filter((p) => p.status === "done" && !p.illustrationOnly);
   if (donePages.length === 0) {
     throw new Error("Nenhuma página traduzida disponível para exportar.");
   }
@@ -322,6 +322,40 @@ export async function exportTranslatedPdf(
     const page = donePages[i];
     onProgress?.(i + 1, donePages.length);
 
+    // Illustration-only pages: keep original artwork untouched (no overlay, no OCR layer)
+    if (page.illustrationOnly) {
+      const rawArtworkUrl = await getRawPageVisualDataUrl(page, source);
+      if (rawArtworkUrl) {
+        const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
+          const img = new Image();
+          img.onload = () =>
+            resolve({ w: img.naturalWidth || 1240, h: img.naturalHeight || 1754 });
+          img.onerror = () => reject(new Error("Falha ao medir ilustração para PDF."));
+          img.src = rawArtworkUrl;
+        });
+
+        const orientation = dims.w > dims.h ? "landscape" : "portrait";
+        const ptW = Math.round(dims.w * 0.48);
+        const ptH = Math.round(dims.h * 0.48);
+
+        if (!pdf) {
+          pdf = new jsPDF({
+            orientation,
+            unit: "pt",
+            format: [ptW, ptH],
+            compress: true,
+          });
+        } else {
+          pdf.addPage([ptW, ptH], orientation);
+        }
+
+        const format = rawArtworkUrl.startsWith("data:image/png") ? "PNG" : "JPEG";
+        pdf.addImage(rawArtworkUrl, format, 0, 0, ptW, ptH, undefined, "FAST");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      continue;
+    }
+
     const hasPositionedRegions = page.segments.some((segment) => Boolean(segment.box2d));
     const rawVisualUrl = hasPositionedRegions
       ? await getRawPageVisualDataUrl(page, source)
@@ -444,6 +478,20 @@ export async function exportTranslatedImagesZip(
     onProgress?.(i + 1, donePages.length);
 
     const pageIndexLabel = String(page.pageNumber).padStart(padLen, "0");
+
+    if (page.illustrationOnly) {
+      const rawArtworkUrl = await getRawPageVisualDataUrl(page, source);
+      if (rawArtworkUrl) {
+        const ext = rawArtworkUrl.startsWith("data:image/png") ? "png" : "jpg";
+        folder.file(
+          `pagina-${pageIndexLabel}-ilustracao.${ext}`,
+          dataUrlToUint8Array(rawArtworkUrl)
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      continue;
+    }
+
     textSummary += `=== PÁGINA ${page.pageNumber} ===\n`;
     for (const seg of page.segments) {
       textSummary += `${getDisplayTranslation(seg)}\n\n`;

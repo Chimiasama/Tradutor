@@ -3,20 +3,24 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookMarked,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
   Download,
+  Edit3,
   FileText,
   FolderDown,
   FolderOpen,
   Image as ImageIcon,
+  ImageOff,
   Layers,
   Loader2,
   Pause,
   Play,
   Plus,
+  RotateCcw,
   Sparkles,
   Upload,
 } from "lucide-react";
@@ -41,7 +45,11 @@ import {
   translateTextsWithoutAi,
 } from "../lib/machineTranslate";
 import { runLocalOcrOnImage, terminateOcrWorkers } from "../lib/ocrEngine";
-import { buildSegmentCoordinate, getDisplayTranslation } from "../lib/reviewEngine";
+import {
+  buildSegmentCoordinate,
+  getDisplayTranslation,
+  updateSegmentReview,
+} from "../lib/reviewEngine";
 import { MangaBatchImporter, type QueuedMangaPage } from "./MangaBatchImporter";
 import {
   getLanguageLabel,
@@ -81,6 +89,27 @@ const CADENCE_DELAY_MS: Record<CadenceMode, number> = {
   balanced: 260,
   fast: 60,
 };
+
+function parsePageRanges(input: string, maxPages: number): Set<number> {
+  const result = new Set<number>();
+  const parts = input.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+  for (const part of parts) {
+    const rangeMatch = part.match(/^(\d+)\s*[-–]\s*(\d+)$/);
+    if (rangeMatch) {
+      const a = Math.max(1, Number(rangeMatch[1]));
+      const b = Math.min(maxPages, Number(rangeMatch[2]));
+      const start = Math.min(a, b);
+      const end = Math.max(a, b);
+      for (let p = start; p <= end; p++) result.add(p);
+      continue;
+    }
+    const num = Number(part);
+    if (Number.isInteger(num) && num >= 1 && num <= maxPages) {
+      result.add(num);
+    }
+  }
+  return result;
+}
 
 function buildSegmentsFromChunks(
   projectId: string,
@@ -216,6 +245,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const [treatPdfAsImages, setTreatPdfAsImages] = useState(false);
   const [pageRangeStart, setPageRangeStart] = useState(1);
   const [pageRangeEnd, setPageRangeEnd] = useState<number | "">("");
+  const [skipPagesInput, setSkipPagesInput] = useState("");
   const [loadingFile, setLoadingFile] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
@@ -225,6 +255,9 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     "side_by_side"
   );
   const [hoveredSegmentId, setHoveredSegmentId] = useState<string | null>(null);
+  const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
+  const [editingSegmentText, setEditingSegmentText] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
   const [manualTermInput, setManualTermInput] = useState<{
     segment: TranslatedSegment;
     text: string;
@@ -275,6 +308,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
   useEffect(() => {
     setImageViewMode("side_by_side");
+    setEditingSegmentId(null);
+    setEditingSegmentText("");
   }, [selectedPageNum, activeProjectId]);
 
   // Keep selected page valid when switching projects
@@ -328,6 +363,25 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         }
 
         const existingPage = working.pages[pageNumber - 1];
+        if (existingPage.illustrationOnly) {
+          if (existingPage.status !== "done") {
+            const pagesCopy = [...working.pages];
+            pagesCopy[pageNumber - 1] = {
+              ...existingPage,
+              status: "done",
+              errorMessage: undefined,
+            };
+            working = {
+              ...working,
+              pages: pagesCopy,
+              processedPages: pagesCopy.filter((p) => p.status === "done").length,
+              updatedAt: Date.now(),
+            };
+            await onSaveProject(working);
+          }
+          continue;
+        }
+
         const hasTranslatedSegments =
           existingPage.status === "done" &&
           existingPage.segments.length > 0 &&
@@ -587,14 +641,25 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           ? source.totalPages
           : Math.max(safeStart, Math.min(Math.trunc(pageRangeEnd), source.totalPages));
 
-      const emptyPages: TranslatedPage[] = Array.from({ length: source.totalPages }, (_, i) => ({
-        pageNumber: i + 1,
-        sourceFileName: source.imageFiles?.[i]?.name,
-        status: "pending",
-        extractionMode:
-          source.kind === "pdf_scan" || source.kind === "manga_image" ? "ocr_vision" : "text",
-        segments: [],
-      }));
+      const skipSet =
+        inputTab === "file" ? parsePageRanges(skipPagesInput, source.totalPages) : new Set<number>();
+
+      const emptyPages: TranslatedPage[] = Array.from({ length: source.totalPages }, (_, i) => {
+        const pageNum = i + 1;
+        const isIllustration =
+          inputTab === "manga_batch"
+            ? Boolean(mangaBatchPages[i]?.illustrationOnly)
+            : skipSet.has(pageNum);
+        return {
+          pageNumber: pageNum,
+          sourceFileName: source.imageFiles?.[i]?.name,
+          status: isIllustration ? "done" : "pending",
+          illustrationOnly: isIllustration || undefined,
+          extractionMode:
+            source.kind === "pdf_scan" || source.kind === "manga_image" ? "ocr_vision" : "text",
+          segments: [],
+        };
+      });
 
       const newProject: TranslationProject = {
         id: projectId,
@@ -650,6 +715,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       setMangaTaskTitle("");
       setPastedText("");
       setPastedTitle("");
+      setSkipPagesInput("");
 
       if (mode === "auto") {
         setLoadingFile(false);
@@ -769,12 +835,18 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   ) => {
     if (!activeProject) return;
     setExportError(null);
-    const donePages = translatedPages
-      .map((page) => ({
-        ...page,
-        segments: page.segments.filter(isExportable),
-      }))
-      .filter((page) => page.segments.length > 0);
+    const isVisualFormat = format === "pdf" || format === "zip";
+    const donePages = activeProject.pages
+      .filter((page) => page.status === "done")
+      .map((page) => {
+        if (page.illustrationOnly) {
+          return isVisualFormat ? { ...page, segments: [] } : null;
+        }
+        const filtered = page.segments.filter(isExportable);
+        if (filtered.length === 0) return null;
+        return { ...page, segments: filtered };
+      })
+      .filter((page): page is TranslatedPage => page !== null);
     const exportProject = { ...activeProject, pages: donePages };
     if (donePages.length === 0) return;
 
@@ -889,6 +961,107 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     }
   };
 
+  const handleToggleIllustrationOnly = async (page: TranslatedPage) => {
+    if (!activeProject || isRunningThisProject) return;
+    const nextValue = !page.illustrationOnly;
+    let previewUrl = page.imageDataUrl;
+    if (nextValue && !previewUrl) {
+      const source = sourcesRef.current.get(activeProject.id);
+      if (source) {
+        try {
+          const payload = await extractSinglePagePayload(
+            source,
+            page.pageNumber,
+            page.extractionMode === "ocr_vision",
+            { includePdfPreview: true }
+          );
+          previewUrl = payload.previewDataUrl;
+        } catch {
+          // Keep going without preview; export will still fetch raw original page
+        }
+      }
+    }
+
+    const pages = activeProject.pages.map((p) => {
+      if (p.pageNumber !== page.pageNumber) return p;
+      return {
+        ...p,
+        illustrationOnly: nextValue || undefined,
+        imageDataUrl: previewUrl ?? p.imageDataUrl,
+        status: nextValue
+          ? ("done" as const)
+          : p.segments.length > 0
+          ? ("done" as const)
+          : ("pending" as const),
+        errorMessage: undefined,
+      };
+    });
+
+    const updated: TranslationProject = {
+      ...activeProject,
+      pages,
+      processedPages: pages.filter((p) => p.status === "done").length,
+      updatedAt: Date.now(),
+    };
+    if (await onSaveProject(updated)) {
+      setEditingSegmentId(null);
+      setImageViewMode("side_by_side");
+    }
+  };
+
+  const handleOpenInlineEdit = (segment: TranslatedSegment) => {
+    setEditingSegmentId(segment.id);
+    setEditingSegmentText(getDisplayTranslation(segment));
+  };
+
+  const handleSaveInlineEdit = async (
+    segment: TranslatedSegment,
+    value: string,
+    approve: boolean
+  ) => {
+    if (!activeProject || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const nextStatus = approve
+        ? "approved"
+        : segment.reviewStatus === "approved"
+        ? "approved"
+        : segment.reviewStatus || "unreviewed";
+      const updated = updateSegmentReview(activeProject, segment.id, segment.pageNumber, {
+        reviewStatus: nextStatus,
+        editedTranslation: value,
+      });
+      if (await onSaveProject(updated)) {
+        setEditingSegmentId(null);
+        setEditingSegmentText("");
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleRestoreOriginalTranslation = async (segment: TranslatedSegment) => {
+    if (!activeProject || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const pages = activeProject.pages.map((page) => {
+        if (page.pageNumber !== segment.pageNumber) return page;
+        return {
+          ...page,
+          segments: page.segments.map((seg) =>
+            seg.id === segment.id ? { ...seg, editedTranslation: undefined } : seg
+          ),
+        };
+      });
+      if (await onSaveProject({ ...activeProject, pages, updatedAt: Date.now() })) {
+        setEditingSegmentId(null);
+        setEditingSegmentText("");
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   const currentPage = useMemo(() => {
     if (!activeProject) return null;
     return activeProject.pages.find((p) => p.pageNumber === selectedPageNum) || null;
@@ -913,15 +1086,19 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           p.pageNumber >= activeProject.startPage &&
           p.pageNumber <= activeProject.endPage &&
           p.status === "done" &&
-          (p.segments.length === 0 ||
+          (p.illustrationOnly ||
+            p.segments.length === 0 ||
             p.segments.some((s) => Boolean(getDisplayTranslation(s).trim())))
       ).length
     : 0;
+  const illustrationOnlyCount =
+    activeProject?.pages.filter((p) => Boolean(p.illustrationOnly)).length ?? 0;
   const hasUntranslatedPagesInRange = activeProject
     ? activeProject.pages.some(
         (p) =>
           p.pageNumber >= activeProject.startPage &&
           p.pageNumber <= activeProject.endPage &&
+          !p.illustrationOnly &&
           (p.status !== "done" ||
             (p.segments.length > 0 &&
               p.segments.every((s) => !getDisplayTranslation(s).trim())))
@@ -932,10 +1109,14 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     activeProject?.pages.filter(
       (page) =>
         page.status === "done" &&
+        !page.illustrationOnly &&
         page.segments.some((segment) => getDisplayTranslation(segment).trim())
     ) ?? [];
   const segmentCount =
-    activeProject?.pages.reduce((total, page) => total + page.segments.length, 0) ?? 0;
+    activeProject?.pages.reduce(
+      (total, page) => (page.illustrationOnly ? total : total + page.segments.length),
+      0
+    ) ?? 0;
   const translatedSegmentCount = translatedPages.reduce(
     (total, page) =>
       total + page.segments.filter((segment) => getDisplayTranslation(segment).trim()).length,
@@ -952,10 +1133,13 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const isExportable = (segment: TranslatedSegment) =>
     Boolean(getDisplayTranslation(segment).trim()) &&
     (exportPartial || segment.reviewStatus === "approved");
+  const hasExportableSegments = translatedPages.some((page) => page.segments.some(isExportable));
   const exportDisabled =
+    Boolean(exportStatus) || isRunningThisProject || !hasExportableSegments;
+  const visualExportDisabled =
     Boolean(exportStatus) ||
     isRunningThisProject ||
-    !translatedPages.some((page) => page.segments.some(isExportable));
+    (!hasExportableSegments && illustrationOnlyCount === 0);
   const missingOriginalVisual = activeProject?.pages.some(
     (page) =>
       page.status === "done" &&
@@ -964,7 +1148,9 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         activeProject.kind === "pdf_scan") &&
       !page.imageDataUrl
   );
-  const hasImageOverlay = currentPage?.segments.some((segment) => Boolean(segment.box2d));
+  const hasImageOverlay =
+    !currentPage?.illustrationOnly &&
+    currentPage?.segments.some((segment) => Boolean(segment.box2d));
   const progressPercent = Math.round((rangeTranslatedPages / rangeTotal) * 100);
 
   return (
@@ -1265,6 +1451,24 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             </div>
           </div>
 
+          {inputTab === "file" && (
+            <div className="flex flex-col gap-1.5 sm:max-w-md">
+              <label className="text-xs font-medium text-slate-700">
+                Páginas somente desenho / sem texto (opcional)
+              </label>
+              <input
+                type="text"
+                value={skipPagesInput}
+                onChange={(e) => setSkipPagesInput(e.target.value)}
+                placeholder="Ex: 1, 4, 10-12"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-indigo-600 focus:outline-none"
+              />
+              <span className="text-[11px] text-slate-400">
+                O OCR e a tradução serão pulados nessas páginas, preservando a arte original no PDF/ZIP.
+              </span>
+            </div>
+          )}
+
           {composerError && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
               {composerError}
@@ -1411,7 +1615,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             )}
 
             {/* Translated File Delivery Bar */}
-            {translatedPages.length > 0 && (
+            {(translatedPages.length > 0 || illustrationOnlyCount > 0) && (
               <div className="flex flex-col gap-3 border-t border-slate-100 pt-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="text-xs text-slate-600">
                   {exportStatus ? (
@@ -1427,6 +1631,11 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                       {translatedSegmentCount > approvedCount && (
                         <span className="ml-1.5 text-slate-500">
                           ({translatedSegmentCount} traduzidos no total)
+                        </span>
+                      )}
+                      {illustrationOnlyCount > 0 && (
+                        <span className="ml-1.5 text-amber-800">
+                          · {illustrationOnlyCount} só desenho
                         </span>
                       )}
                       {(activeProject.kind === "pdf_auto" || activeProject.kind === "pdf_scan") && (
@@ -1449,7 +1658,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                   </label>
                   <button
                     type="button"
-                    disabled={exportDisabled}
+                    disabled={visualExportDisabled}
                     onClick={() => handleExportTranslation("pdf")}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap ${
                       activeProject.kind === "pdf_auto" || activeProject.kind === "pdf_scan"
@@ -1477,7 +1686,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
                   <button
                     type="button"
-                    disabled={exportDisabled}
+                    disabled={visualExportDisabled}
                     onClick={() => handleExportTranslation("zip")}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 whitespace-nowrap ${
                       activeProject.kind === "manga_image"
@@ -1609,15 +1818,19 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
               {currentPage && (
                 <span className="ml-2 text-xs text-slate-500">
                   {currentPage.sourceFileName ? `${currentPage.sourceFileName} · ` : ""}
-                  {currentPage.extractionMode === "ocr_vision" ? "OCR Imagem" : "Texto/OCR PDF"}
-                  {activeProject.kind === "manga_image"
+                  {currentPage.illustrationOnly
+                    ? "Somente desenho (sem tradução)"
+                    : currentPage.extractionMode === "ocr_vision"
+                    ? "OCR Imagem"
+                    : "Texto/OCR PDF"}
+                  {activeProject.kind === "manga_image" && !currentPage.illustrationOnly
                     ? ` · Ordem: ${
                         activeProject.readingDirection === "ltr_comic"
                           ? "Esquerda → Direita"
                           : "Direita → Esquerda"
                       }`
                     : ""}
-                  {currentPage.detectedLanguage
+                  {currentPage.detectedLanguage && !currentPage.illustrationOnly
                     ? ` · ${currentPage.detectedLanguage.name} (${Math.round(
                         currentPage.detectedLanguage.confidence * 100
                       )}%)`
@@ -1626,8 +1839,27 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
               )}
             </div>
 
-            {currentPage?.imageDataUrl && (
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {currentPage && (
+                <button
+                  type="button"
+                  disabled={isRunningThisProject}
+                  onClick={() => void handleToggleIllustrationOnly(currentPage)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 whitespace-nowrap ${
+                    currentPage.illustrationOnly
+                      ? "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  <ImageOff className="h-3.5 w-3.5" />
+                  <span>
+                    {currentPage.illustrationOnly ? "Somente desenho (ativado)" : "Só desenho"}
+                  </span>
+                </button>
+              )}
+
+              {currentPage?.imageDataUrl && !currentPage.illustrationOnly && (
+                <div className="flex flex-wrap items-center gap-2">
                 <div className="inline-flex rounded-lg bg-slate-100 p-1">
                   <button
                     type="button"
@@ -1682,11 +1914,49 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                 )}
               </div>
             )}
+            </div>
           </div>
 
           {/* Page Content Area */}
           {currentPage && (
             <div className="rounded-xl border border-slate-200 bg-white p-5">
+              {currentPage.illustrationOnly ? (
+                <div className="space-y-4">
+                  <div className="flex flex-col gap-3 rounded-lg border border-amber-200 bg-amber-50/70 p-4 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-start gap-2.5 text-sm text-amber-950">
+                      <ImageOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                      <div>
+                        <p className="font-semibold">
+                          Página {currentPage.pageNumber} marcada como somente desenho
+                        </p>
+                        <p className="mt-0.5 text-xs text-amber-900">
+                          O OCR e a tradução automática são ignorados nesta página. Ao exportar o PDF ou pasta ZIP, a arte original é mantida intacta.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRunningThisProject}
+                      onClick={() => void handleToggleIllustrationOnly(currentPage)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-40 whitespace-nowrap shrink-0"
+                    >
+                      <span>Permitir tradução nesta página</span>
+                    </button>
+                  </div>
+
+                  {currentPage.imageDataUrl && (
+                    <div className="mx-auto max-w-xl overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
+                      <img
+                        src={currentPage.imageDataUrl}
+                        alt={`Ilustração original — Página ${currentPage.pageNumber}`}
+                        referrerPolicy="no-referrer"
+                        className="block w-full h-auto"
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
               {currentPage.status === "pending" && (
                 <div className="py-16 text-center text-sm text-slate-500">
                   {isRunningThisProject
@@ -1815,50 +2085,144 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                                   : ""}
                               </span>
 
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const selected = window.getSelection()?.toString().trim();
-                                  if (selected && selected.length <= 60) {
-                                    onInspectTerm({
-                                      term: selected,
-                                      contextSentence: seg.originalText,
-                                      sourceLanguage:
-                                        currentPage.detectedLanguage?.code ||
-                                        activeProject.confirmedSourceLanguage ||
-                                        activeProject.sourceLanguage,
-                                      targetLanguage: activeProject.targetLanguage,
-                                      occurrence: {
-                                        projectId: activeProject.id,
-                                        projectTitle: activeProject.title,
-                                        pageNumber: seg.pageNumber,
-                                        paragraphIndex: seg.paragraphIndex,
-                                        lineRange: seg.lineRange,
-                                        snippet: seg.originalText.slice(0, 120),
-                                      },
-                                    });
-                                  } else {
-                                    setManualTermInput({ segment: seg, text: "" });
-                                  }
-                                }}
-                                className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap"
-                              >
-                                <BookMarked className="h-3.5 w-3.5" />
-                                <span>Confirmar palavra no banco</span>
-                              </button>
+                              <div className="flex flex-wrap items-center gap-3">
+                                <button
+                                  type="button"
+                                  disabled={isRunningThisProject}
+                                  onClick={() => handleOpenInlineEdit(seg)}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-indigo-700 disabled:opacity-40 whitespace-nowrap"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                  <span>{translatedValue ? "Editar tradução" : "Inserir tradução"}</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const selected = window.getSelection()?.toString().trim();
+                                    if (selected && selected.length <= 60) {
+                                      onInspectTerm({
+                                        term: selected,
+                                        contextSentence: seg.originalText,
+                                        sourceLanguage:
+                                          currentPage.detectedLanguage?.code ||
+                                          activeProject.confirmedSourceLanguage ||
+                                          activeProject.sourceLanguage,
+                                        targetLanguage: activeProject.targetLanguage,
+                                        occurrence: {
+                                          projectId: activeProject.id,
+                                          projectTitle: activeProject.title,
+                                          pageNumber: seg.pageNumber,
+                                          paragraphIndex: seg.paragraphIndex,
+                                          lineRange: seg.lineRange,
+                                          snippet: seg.originalText.slice(0, 120),
+                                        },
+                                      });
+                                    } else {
+                                      setManualTermInput({ segment: seg, text: "" });
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap"
+                                >
+                                  <BookMarked className="h-3.5 w-3.5" />
+                                  <span>Confirmar palavra no banco</span>
+                                </button>
+                              </div>
                             </div>
 
                             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                               <div className="text-sm leading-relaxed text-slate-600">
                                 {seg.originalText}
                               </div>
-                              <div className="text-sm font-medium leading-relaxed text-slate-900">
-                                {translatedValue || (
-                                  <span className="font-normal italic text-slate-400">
-                                    Aguardando tradução...
-                                  </span>
-                                )}
-                              </div>
+
+                              {editingSegmentId === seg.id ? (
+                                <div className="space-y-2">
+                                  <textarea
+                                    rows={Math.max(2, Math.min(8, Math.ceil((editingSegmentText.length || 40) / 55)))}
+                                    value={editingSegmentText}
+                                    onChange={(e) => setEditingSegmentText(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                                        e.preventDefault();
+                                        void handleSaveInlineEdit(seg, editingSegmentText, false);
+                                      } else if (e.key === "Escape") {
+                                        setEditingSegmentId(null);
+                                        setEditingSegmentText("");
+                                      }
+                                    }}
+                                    aria-label="Editar tradução do trecho"
+                                    className="w-full rounded-lg border border-indigo-500 bg-white px-3 py-2 text-sm leading-relaxed text-slate-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                    autoFocus
+                                  />
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={savingEdit}
+                                      onClick={() =>
+                                        void handleSaveInlineEdit(seg, editingSegmentText, false)
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                                    >
+                                      <Check className="h-3.5 w-3.5" />
+                                      <span>Salvar</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={savingEdit || !editingSegmentText.trim()}
+                                      onClick={() =>
+                                        void handleSaveInlineEdit(seg, editingSegmentText.trim(), true)
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                                    >
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      <span>Salvar e aprovar</span>
+                                    </button>
+                                    {seg.editedTranslation !== undefined && seg.translatedText && (
+                                      <button
+                                        type="button"
+                                        disabled={savingEdit}
+                                        onClick={() => void handleRestoreOriginalTranslation(seg)}
+                                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                                      >
+                                        <RotateCcw className="h-3 w-3" />
+                                        <span>Restaurar original</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={savingEdit}
+                                      onClick={() => {
+                                        setEditingSegmentId(null);
+                                        setEditingSegmentText("");
+                                      }}
+                                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+                                    >
+                                      Cancelar
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="space-y-1">
+                                  <button
+                                    type="button"
+                                    disabled={isRunningThisProject}
+                                    onClick={() => handleOpenInlineEdit(seg)}
+                                    title="Clique para editar esta tradução"
+                                    className="w-full rounded-md text-left text-sm font-medium leading-relaxed text-slate-900 hover:bg-slate-50 disabled:cursor-default disabled:hover:bg-transparent transition-colors"
+                                  >
+                                    {translatedValue || (
+                                      <span className="font-normal italic text-slate-400">
+                                        Aguardando tradução...
+                                      </span>
+                                    )}
+                                  </button>
+                                  {seg.editedTranslation !== undefined && (
+                                    <span className="block text-[11px] text-indigo-600">
+                                      Editada manualmente
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
 
                             {manualTermInput?.segment.id === seg.id && (
@@ -1959,6 +2323,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                     </div>
                   )}
                 </div>
+              )}
+                </>
               )}
             </div>
           )}

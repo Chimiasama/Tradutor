@@ -179,7 +179,7 @@ export function deriveLocalGlossaryFromProject(
   const sourceFallback = project.confirmedSourceLanguage || project.sourceLanguage;
 
   for (const page of project.pages) {
-    if (page.status !== "done") continue;
+    if (page.status !== "done" || page.illustrationOnly) continue;
     const pageSourceLang = page.detectedLanguage?.code || sourceFallback;
 
     for (const seg of page.segments) {
