@@ -164,19 +164,19 @@ export async function renderTranslatedImageOverlay(
 
     if (isDocumentText) {
       // Seamless layout-preserving text replacement for PDFs and scanned documents
-      const padEraseX = Math.max(2, Math.round(canvas.width * 0.0025));
-      const padEraseY = Math.max(2, Math.round(canvas.height * 0.002));
+      const padEraseX = Math.max(1, Math.round(canvas.width * 0.0012));
+      const padEraseY = Math.max(1, Math.round(canvas.height * 0.0012));
       const x = Math.max(0, rawX - padEraseX);
       const y = Math.max(0, rawY - padEraseY);
-      const w = Math.min(canvas.width - x, Math.max(24, rawW + padEraseX * 2));
-      const h = Math.min(canvas.height - y, Math.max(14, rawH + padEraseY * 2));
+      const w = Math.min(canvas.width - x, Math.max(16, rawW + padEraseX * 2));
+      const h = Math.min(canvas.height - y, Math.max(10, rawH + padEraseY * 2));
 
       const { fillCss, inkCss } = sampleLocalBackground(
         ctx,
         rawX,
         rawY,
-        Math.max(16, rawW),
-        Math.max(12, rawH),
+        Math.max(12, rawW),
+        Math.max(10, rawH),
         canvas.width,
         canvas.height
       );
@@ -186,40 +186,44 @@ export async function renderTranslatedImageOverlay(
       ctx.fillStyle = fillCss;
       ctx.fillRect(x, y, w, h);
 
+      // Clip text rendering strictly to this column box so translated prose never bleeds across gutters
+      ctx.beginPath();
+      ctx.rect(x, y, w, Math.min(canvas.height - y, h + padEraseY * 2));
+      ctx.clip();
+
       const origLines = estimateOriginalLineCount(seg.lineRange);
-      const estimatedLineH = Math.max(11, rawH / origLines);
-      let fontSize = Math.max(9, Math.min(46, Math.round(estimatedLineH * 0.78)));
-      const innerW = Math.max(20, w - 4);
-      const maxAllowedH = h + Math.max(4, estimatedLineH * 0.25);
+      const estimatedLineH = Math.max(9, rawH / origLines);
+      let fontSize = Math.max(7, Math.min(46, Math.round(estimatedLineH * 0.78)));
+      const innerW = Math.max(14, w - 2);
+      const maxAllowedH = h + Math.max(2, padEraseY);
 
       const isHeadingLike = origLines === 1 && fontSize >= 18 && textToDraw.length <= 90;
       const fontWeight = isHeadingLike ? "600" : "400";
 
       let lines: string[] = [];
-      while (fontSize >= 9) {
+      let lineRatio = 1.18;
+      while (fontSize >= 6.5) {
+        lineRatio = fontSize <= 11 ? 1.12 : 1.18;
         ctx.font = `${fontWeight} ${fontSize}px "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
         lines = wrapCanvasText(ctx, textToDraw, innerW);
-        const totalH = lines.length * (fontSize * 1.22);
-        if (totalH <= maxAllowedH || fontSize === 9) break;
-        fontSize -= 1;
+        const totalH = lines.length * (fontSize * lineRatio);
+        if (totalH <= maxAllowedH || fontSize <= 6.5) break;
+        fontSize = Math.max(6.5, fontSize - 0.5);
       }
 
-      const lineHeight = Math.max(10, Math.round(fontSize * 1.2));
+      const lineHeight = Math.max(7.5, fontSize * lineRatio);
       const totalTextH = lines.length * lineHeight;
-
-      // If translated text still slightly exceeds original box height, expand erase background carefully
-      if (totalTextH > h) {
-        ctx.fillStyle = fillCss;
-        ctx.fillRect(x, y, w, Math.min(canvas.height - y, totalTextH + 4));
-      }
 
       ctx.fillStyle = inkCss;
       ctx.textBaseline = "top";
       ctx.textAlign = "left";
 
-      const startY = y + Math.max(1, (Math.max(h, totalTextH) - totalTextH) / 2);
+      const startY =
+        totalTextH <= h
+          ? y + Math.max(0.5, (h - totalTextH) / 2)
+          : y + 0.5;
       lines.forEach((line, idx) => {
-        ctx.fillText(line, x + 2, startY + idx * lineHeight);
+        ctx.fillText(line, x + 1, startY + idx * lineHeight);
       });
       ctx.restore();
       continue;

@@ -314,91 +314,94 @@ function clampNorm(value: number): number {
   return Math.max(0, Math.min(1000, Math.round(value)));
 }
 
-function extractPositionedParagraphsFromPdfItems(
-  items: Array<{
-    str?: string;
-    transform?: number[];
-    width?: number;
-    height?: number;
-    hasEOL?: boolean;
-  }>,
-  baseViewport: pdfjsLib.PageViewport
-): ParagraphChunk[] {
-  const pageW = Math.max(1, baseViewport.width);
-  const pageH = Math.max(1, baseViewport.height);
+interface HorizontalGap {
+  start: number;
+  end: number;
+  width: number;
+}
 
-  const positioned: PositionedPdfItem[] = [];
+function findEmptyIntervals(
+  spans: Array<{ start: number; end: number }>,
+  minGap: number,
+  expand = 0
+): HorizontalGap[] {
+  if (spans.length < 2) return [];
+  const merged = spans
+    .map((s) => ({ start: s.start - expand, end: s.end + expand }))
+    .sort((a, b) => a.start - b.start);
 
-  for (const item of items) {
-    const str = item.str ?? "";
-    if (!str.trim()) continue;
-    const t = item.transform;
-    if (!t || t.length < 6) continue;
-
-    const fontH = Math.max(
-      Math.abs(item.height || 0),
-      Math.hypot(t[2], t[3]),
-      Math.hypot(t[0], t[1]),
-      8
-    );
-    const itemW = Math.max(Math.abs(item.width || 0), str.length * fontH * 0.42);
-    const tx = t[4];
-    const ty = t[5];
-
-    const [va, vb, vc, vd, ve, vf] = baseViewport.transform;
-    const project = (px: number, py: number): [number, number] => [
-      va * px + vc * py + ve,
-      vb * px + vd * py + vf,
-    ];
-
-    const [p1x, p1y] = project(tx, ty - fontH * 0.22);
-    const [p2x, p2y] = project(tx + itemW, ty + fontH * 0.96);
-
-    const x0 = Math.min(p1x, p2x);
-    const x1 = Math.max(p1x, p2x);
-    const y0 = Math.min(p1y, p2y);
-    const y1 = Math.max(p1y, p2y);
-
-    positioned.push({
-      str,
-      xmin: x0,
-      ymin: y0,
-      xmax: x1,
-      ymax: y1,
-      fontH,
-    });
+  const consolidated: Array<{ start: number; end: number }> = [merged[0]];
+  for (let i = 1; i < merged.length; i++) {
+    const prev = consolidated[consolidated.length - 1];
+    const curr = merged[i];
+    if (curr.start <= prev.end) {
+      prev.end = Math.max(prev.end, curr.end);
+    } else {
+      consolidated.push({ start: curr.start, end: curr.end });
+    }
   }
 
-  if (positioned.length === 0) return [];
+  const gaps: HorizontalGap[] = [];
+  for (let i = 1; i < consolidated.length; i++) {
+    const start = consolidated[i - 1].end;
+    const end = consolidated[i].start;
+    const width = end - start;
+    if (width >= minGap) {
+      gaps.push({ start, end, width });
+    }
+  }
+  return gaps;
+}
 
-  // Sort items into rough top-to-bottom, left-to-right order
-  positioned.sort((a, b) => {
+function computeBodyFontHeight(items: PositionedPdfItem[]): number {
+  if (items.length === 0) return 10;
+  const weighted: Array<{ h: number; w: number }> = items
+    .map((it) => ({ h: it.fontH, w: Math.max(1, it.str.trim().length) }))
+    .sort((a, b) => a.h - b.h);
+  const totalW = weighted.reduce((acc, item) => acc + item.w, 0);
+  let running = 0;
+  for (const item of weighted) {
+    running += item.w;
+    if (running >= totalW * 0.5) return item.h;
+  }
+  return weighted[Math.floor(weighted.length / 2)].h;
+}
+
+/**
+ * Merges PDF fragments on the same horizontal row within a single column/band.
+ */
+function buildLinesFromItems(
+  items: PositionedPdfItem[],
+  maxHorizontalGapFactor = 2.6,
+  maxAbsGap = 36
+): PositionedPdfLine[] {
+  const sorted = [...items].sort((a, b) => {
     const midA = (a.ymin + a.ymax) / 2;
     const midB = (b.ymin + b.ymax) / 2;
-    const tol = Math.max(a.fontH, b.fontH) * 0.45;
+    const tol = Math.min(a.fontH, b.fontH) * 0.45;
     if (Math.abs(midA - midB) <= tol) {
       return a.xmin - b.xmin;
     }
     return midA - midB;
   });
 
-  // Group into column-aware visual lines
   const lines: PositionedPdfLine[] = [];
-  for (const item of positioned) {
+  for (const item of sorted) {
     const itemMidY = (item.ymin + item.ymax) / 2;
     const last = lines[lines.length - 1];
 
     if (last) {
       const lastMidY = (last.ymin + last.ymax) / 2;
       const maxFontH = Math.max(last.avgFontH, item.fontH);
-      const sameRow = Math.abs(itemMidY - lastMidY) <= maxFontH * 0.55;
+      const minFontH = Math.min(last.avgFontH, item.fontH);
+      const sameRow = Math.abs(itemMidY - lastMidY) <= Math.max(3, minFontH * 0.55);
       const horizontalGap = item.xmin - last.xmax;
-      // Avoid merging across distinct columns or table cells with wide horizontal separation
-      const reasonableGap = horizontalGap >= -maxFontH * 0.8 && horizontalGap <= Math.max(28, maxFontH * 2.6);
+      const allowedGap = Math.max(10, Math.min(maxAbsGap, maxFontH * maxHorizontalGapFactor));
+      const reasonableGap = horizontalGap >= -maxFontH * 0.8 && horizontalGap <= allowedGap;
 
       if (sameRow && reasonableGap) {
         const needsSpace =
-          horizontalGap > maxFontH * 0.14 &&
+          horizontalGap > minFontH * 0.14 &&
           !last.text.endsWith(" ") &&
           !item.str.startsWith(" ");
         last.text += (needsSpace ? " " : "") + item.str;
@@ -421,7 +424,326 @@ function extractPositionedParagraphsFromPdfItems(
     });
   }
 
-  // Group consecutive visual lines into layout-preserving paragraph blocks
+  return lines;
+}
+
+/**
+ * Recursive X-Y Cut layout analyzer: cleanly separates full-width headers/titles,
+ * footers, and multi-column zones (2, 3, 4+ columns) so reading order flows
+ * top-to-bottom within each column rather than merging across column gutters.
+ */
+function partitionIntoColumnLeaves(
+  items: PositionedPdfItem[],
+  bodyFontH: number,
+  pageW: number,
+  depth = 0
+): PositionedPdfItem[][] {
+  if (items.length <= 2 || depth >= 7) return [items];
+
+  const zoneMinX = Math.min(...items.map((it) => it.xmin));
+  const zoneMaxX = Math.max(...items.map((it) => it.xmax));
+  const zoneW = zoneMaxX - zoneMinX;
+
+  // 1) First try a strict vertical (X) column cut when the zone is wide enough
+  //    to contain multiple columns separated by a consistent empty vertical gutter.
+  const minGutter = Math.max(7.5, bodyFontH * 0.85);
+  if (zoneW > pageW * 0.42) {
+    const xGaps = findEmptyIntervals(
+      items.map((it) => ({ start: it.xmin, end: it.xmax })),
+      minGutter
+    ).filter((g) => {
+      // Ignore tiny side-margin indents; only cut inside the central 80% of the zone
+      const rel = (g.start + g.end) / 2 - zoneMinX;
+      return rel > zoneW * 0.12 && rel < zoneW * 0.88;
+    });
+
+    if (xGaps.length > 0) {
+      // Verify each gap separates substantial column slices (not just a single stray word/number)
+      const validCuts: number[] = [];
+      const candidates = xGaps.map((g) => (g.start + g.end) / 2);
+      const boundaries = [zoneMinX - 1, ...candidates, zoneMaxX + 1];
+
+      let allSubstantial = true;
+      for (let i = 0; i < boundaries.length - 1; i++) {
+        const slice = items.filter((it) => {
+          const mid = (it.xmin + it.xmax) / 2;
+          return mid >= boundaries[i] && mid < boundaries[i + 1];
+        });
+        if (slice.length === 0) {
+          allSubstantial = false;
+          break;
+        }
+        const sliceChars = slice.reduce((acc, it) => acc + it.str.trim().length, 0);
+        const sliceW =
+          Math.max(...slice.map((it) => it.xmax)) - Math.min(...slice.map((it) => it.xmin));
+        if (sliceChars < 3 && sliceW < bodyFontH * 2) {
+          allSubstantial = false;
+          break;
+        }
+      }
+
+      if (allSubstantial) {
+        validCuts.push(...candidates);
+      } else {
+        // Fallback: pick only the single widest inner gap that separates two substantial sides
+        const sortedGaps = [...xGaps].sort((a, b) => b.width - a.width);
+        for (const g of sortedGaps) {
+          const cutX = (g.start + g.end) / 2;
+          const left = items.filter((it) => (it.xmin + it.xmax) / 2 < cutX);
+          const right = items.filter((it) => (it.xmin + it.xmax) / 2 >= cutX);
+          if (left.length >= 2 && right.length >= 2) {
+            validCuts.push(cutX);
+            break;
+          }
+        }
+      }
+
+      if (validCuts.length > 0) {
+        const cuts = [zoneMinX - 1, ...validCuts.sort((a, b) => a - b), zoneMaxX + 1];
+        const leaves: PositionedPdfItem[][] = [];
+        for (let i = 0; i < cuts.length - 1; i++) {
+          const colItems = items.filter((it) => {
+            const mid = (it.xmin + it.xmax) / 2;
+            return mid >= cuts[i] && mid < cuts[i + 1];
+          });
+          if (colItems.length > 0) {
+            leaves.push(...partitionIntoColumnLeaves(colItems, bodyFontH, pageW, depth + 1));
+          }
+        }
+        return leaves;
+      }
+    }
+  }
+
+  // 2) Try horizontal (Y) cuts to isolate banners, titles, footers, or stacked sections
+  //    (once a full-width title is split off, the column zone below it will pass X-cut cleanly).
+  const yGaps = findEmptyIntervals(
+    items.map((it) => ({ start: it.ymin, end: it.ymax })),
+    Math.max(5.5, bodyFontH * 0.7)
+  );
+
+  if (yGaps.length > 0) {
+    // Prefer the largest horizontal gap first so major page bands (title / body / footer) separate cleanly
+    const sortedYGaps = [...yGaps].sort((a, b) => b.width - a.width);
+    const best = sortedYGaps[0];
+    const cutY = (best.start + best.end) / 2;
+    const topItems = items.filter((it) => (it.ymin + it.ymax) / 2 < cutY);
+    const botItems = items.filter((it) => (it.ymin + it.ymax) / 2 >= cutY);
+
+    if (topItems.length > 0 && botItems.length > 0) {
+      return [
+        ...partitionIntoColumnLeaves(topItems, bodyFontH, pageW, depth + 1),
+        ...partitionIntoColumnLeaves(botItems, bodyFontH, pageW, depth + 1),
+      ];
+    }
+  }
+
+  // 3) Low-crossing X-cut fallback: handles cases where a full-width heading or single
+  //    spanning line sits tightly above a multi-column body without a large Y-gap,
+  //    or where a single noisy OCR line accidentally crosses the column gutter.
+  if (zoneW > pageW * 0.48 && items.length >= 10) {
+    const lineRows = buildLinesFromItems(items, 1.35, Math.max(12, bodyFontH * 1.4));
+    const wideRows = lineRows.filter(
+      (l) => l.xmax - l.xmin > zoneW * 0.52 || l.avgFontH >= bodyFontH * 1.32
+    );
+
+    if (wideRows.length > 0 && wideRows.length < lineRows.length * 0.45) {
+      const bodyOnly = items.filter((it) => {
+        const itMidY = (it.ymin + it.ymax) / 2;
+        return !wideRows.some(
+          (w) => itMidY >= w.ymin - 1 && itMidY <= w.ymax + 1 && it.xmin >= w.xmin - 1 && it.xmax <= w.xmax + 1
+        );
+      });
+
+      if (bodyOnly.length >= 6) {
+        const bodyXGaps = findEmptyIntervals(
+          bodyOnly.map((it) => ({ start: it.xmin, end: it.xmax })),
+          minGutter
+        ).filter((g) => {
+          const rel = (g.start + g.end) / 2 - zoneMinX;
+          return rel > zoneW * 0.14 && rel < zoneW * 0.86;
+        });
+
+        if (bodyXGaps.length > 0) {
+          // Separate spanning rows above/below the multi-column band
+          const bodyMinY = Math.min(...bodyOnly.map((it) => it.ymin));
+          const bodyMaxY = Math.max(...bodyOnly.map((it) => it.ymax));
+          const topSpan = items.filter(
+            (it) => (it.ymin + it.ymax) / 2 < bodyMinY && !bodyOnly.includes(it)
+          );
+          const botSpan = items.filter(
+            (it) => (it.ymin + it.ymax) / 2 > bodyMaxY && !bodyOnly.includes(it)
+          );
+          const midSpan = items.filter(
+            (it) => !bodyOnly.includes(it) && !topSpan.includes(it) && !botSpan.includes(it)
+          );
+
+          // Only accept if at least one spanning header/footer actually caused the blockage
+          if (topSpan.length > 0 || botSpan.length > 0) {
+            const result: PositionedPdfItem[][] = [];
+            if (topSpan.length > 0) {
+              result.push(...partitionIntoColumnLeaves(topSpan, bodyFontH, pageW, depth + 1));
+            }
+            result.push(...partitionIntoColumnLeaves(bodyOnly, bodyFontH, pageW, depth + 1));
+            if (midSpan.length > 0) {
+              result.push(...partitionIntoColumnLeaves(midSpan, bodyFontH, pageW, depth + 1));
+            }
+            if (botSpan.length > 0) {
+              result.push(...partitionIntoColumnLeaves(botSpan, bodyFontH, pageW, depth + 1));
+            }
+            return result;
+          }
+
+          // Fallback: if spanning line(s) are strictly interleaved horizontally inside the column body,
+          // partition bodyOnly into left->right columns directly and keep interleaved wide lines separate.
+          const cuts = [
+            zoneMinX - 1,
+            ...bodyXGaps.map((g) => (g.start + g.end) / 2).sort((a, b) => a - b),
+            zoneMaxX + 1,
+          ];
+          const cols: PositionedPdfItem[][] = [];
+          for (let i = 0; i < cuts.length - 1; i++) {
+            const slice = bodyOnly.filter((it) => {
+              const mid = (it.xmin + it.xmax) / 2;
+              return mid >= cuts[i] && mid < cuts[i + 1];
+            });
+            if (slice.length > 0) cols.push(slice);
+          }
+          if (cols.length >= 2) {
+            return [...cols, midSpan].filter((c) => c.length > 0);
+          }
+        }
+      }
+    }
+
+    // Even if there were no wide lines (e.g., 1-2 tight OCR fragments bridging a gutter),
+    // try a bin-based ink density valley detector across 200 horizontal bins.
+    const bins = 200;
+    const coverage = new Int32Array(bins);
+    for (const row of lineRows) {
+      const b0 = Math.max(0, Math.floor(((row.xmin - zoneMinX) / zoneW) * bins));
+      const b1 = Math.min(bins - 1, Math.ceil(((row.xmax - zoneMinX) / zoneW) * bins));
+      for (let b = b0; b <= b1; b++) coverage[b] += 1;
+    }
+
+    const totalRows = Math.max(1, lineRows.length);
+    const maxAllowedCrossing = Math.max(1, Math.floor(totalRows * 0.08));
+    const lowBins: Array<{ start: number; end: number }> = [];
+    let runStart = -1;
+    for (let b = Math.floor(bins * 0.14); b <= Math.floor(bins * 0.86); b++) {
+      if (coverage[b] <= maxAllowedCrossing) {
+        if (runStart < 0) runStart = b;
+      } else if (runStart >= 0) {
+        lowBins.push({ start: runStart, end: b - 1 });
+        runStart = -1;
+      }
+    }
+    if (runStart >= 0) lowBins.push({ start: runStart, end: Math.floor(bins * 0.86) });
+
+    const validValleys = lowBins.filter((v) => ((v.end - v.start + 1) / bins) * zoneW >= minGutter);
+    if (validValleys.length > 0) {
+      const cuts = [
+        zoneMinX - 1,
+        ...validValleys.map((v) => zoneMinX + (((v.start + v.end + 1) / 2) / bins) * zoneW),
+        zoneMaxX + 1,
+      ];
+      const cols: PositionedPdfItem[][] = [];
+      for (let i = 0; i < cuts.length - 1; i++) {
+        const colItems = items.filter((it) => {
+          const mid = (it.xmin + it.xmax) / 2;
+          return mid >= cuts[i] && mid < cuts[i + 1];
+        });
+        if (colItems.length >= 2) {
+          cols.push(colItems);
+        }
+      }
+      if (cols.length >= 2) {
+        return cols.flatMap((c) => partitionIntoColumnLeaves(c, bodyFontH, pageW, depth + 1));
+      }
+    }
+  }
+
+  return [items];
+}
+
+function joinLinesPreservingHyphens(lines: PositionedPdfLine[]): string {
+  let joined = "";
+  for (const rawLine of lines) {
+    const lineText = rawLine.text.trim();
+    if (!lineText) continue;
+    if (!joined) {
+      joined = lineText;
+    } else if (/[A-Za-zÀ-ÿ]-$/.test(joined) && /^[a-zà-ÿ]/.test(lineText)) {
+      // Only remove hyphenation when a word was literally broken across lines
+      joined = joined.slice(0, -1) + lineText;
+    } else {
+      joined += " " + lineText;
+    }
+  }
+  return joined;
+}
+
+function extractPositionedParagraphsFromPdfItems(
+  items: Array<{
+    str?: string;
+    transform?: number[];
+    width?: number;
+    height?: number;
+    hasEOL?: boolean;
+  }>,
+  baseViewport: pdfjsLib.PageViewport
+): ParagraphChunk[] {
+  const pageW = Math.max(1, baseViewport.width);
+  const pageH = Math.max(1, baseViewport.height);
+
+  const positioned: PositionedPdfItem[] = [];
+  const [va, vb, vc, vd, ve, vf] = baseViewport.transform;
+  const project = (px: number, py: number): [number, number] => [
+    va * px + vc * py + ve,
+    vb * px + vd * py + vf,
+  ];
+
+  for (const item of items) {
+    const str = item.str ?? "";
+    if (!str.trim()) continue;
+    const t = item.transform;
+    if (!t || t.length < 6) continue;
+
+    const fontH = Math.max(
+      Math.abs(item.height || 0),
+      Math.hypot(t[2], t[3]),
+      Math.hypot(t[0], t[1]),
+      6
+    );
+    // Trust real PDF item.width whenever present so we never artificially inflate text into gutters
+    const itemW =
+      item.width && item.width > 0 ? item.width : str.length * fontH * 0.42;
+    const tx = t[4];
+    const ty = t[5];
+
+    const [p1x, p1y] = project(tx, ty - fontH * 0.22);
+    const [p2x, p2y] = project(tx + itemW, ty + fontH * 0.96);
+
+    const x0 = Math.min(p1x, p2x);
+    const x1 = Math.max(p1x, p2x);
+    const y0 = Math.min(p1y, p2y);
+    const y1 = Math.max(p1y, p2y);
+
+    positioned.push({
+      str,
+      xmin: x0,
+      ymin: y0,
+      xmax: x1,
+      ymax: y1,
+      fontH,
+    });
+  }
+
+  if (positioned.length === 0) return [];
+
+  const bodyFontH = computeBodyFontHeight(positioned);
+  const columnLeaves = partitionIntoColumnLeaves(positioned, bodyFontH, pageW);
+
   const blocks: Array<{
     lines: PositionedPdfLine[];
     startLine: number;
@@ -433,57 +755,90 @@ function extractPositionedParagraphsFromPdfItems(
     avgFontH: number;
   }> = [];
 
-  lines.forEach((line, idx) => {
-    const lineNum = idx + 1;
-    const prev = blocks[blocks.length - 1];
+  let globalLineNum = 0;
 
-    if (prev) {
-      const lastLine = prev.lines[prev.lines.length - 1];
-      const verticalGap = line.ymin - lastLine.ymax;
-      const fontRatio =
-        Math.max(prev.avgFontH, line.avgFontH) / Math.max(1, Math.min(prev.avgFontH, line.avgFontH));
+  for (const leafItems of columnLeaves) {
+    const lines = buildLinesFromItems(leafItems, 2.8, 42);
+    if (lines.length === 0) continue;
 
-      // Check horizontal overlap (same column) and similar left margin
-      const overlapX = Math.min(prev.xmax, line.xmax) - Math.max(prev.xmin, line.xmin);
-      const minW = Math.max(1, Math.min(prev.xmax - prev.xmin, line.xmax - line.xmin));
-      const sameColumn = overlapX > minW * 0.25 || Math.abs(prev.xmin - line.xmin) < prev.avgFontH * 2.5;
-      const similarMargin = Math.abs(prev.xmin - line.xmin) < Math.max(36, prev.avgFontH * 3);
-      const closeVertically = verticalGap >= -prev.avgFontH * 0.4 && verticalGap <= prev.avgFontH * 1.15;
-      const notTooBig = prev.lines.length < 6;
-      const prevEndedShortSentence =
-        prev.lines.length >= 2 &&
-        /[.!?。！？]$/.test(lastLine.text) &&
-        lastLine.xmax - lastLine.xmin < (prev.xmax - prev.xmin) * 0.72;
+    // Estimate this column's natural left margin and width from its lines
+    const sortedLefts = lines.map((l) => l.xmin).sort((a, b) => a - b);
+    const colLeftX = sortedLefts[Math.min(sortedLefts.length - 1, Math.floor(sortedLefts.length * 0.15))];
+    const colRightX = Math.max(...lines.map((l) => l.xmax));
+    const colWidth = Math.max(1, colRightX - colLeftX);
+    const leafStartBlockIdx = blocks.length;
 
-      if (sameColumn && similarMargin && closeVertically && fontRatio < 1.28 && notTooBig && !prevEndedShortSentence) {
-        prev.lines.push(line);
-        prev.endLine = lineNum;
-        prev.xmin = Math.min(prev.xmin, line.xmin);
-        prev.ymin = Math.min(prev.ymin, line.ymin);
-        prev.xmax = Math.max(prev.xmax, line.xmax);
-        prev.ymax = Math.max(prev.ymax, line.ymax);
-        return;
+    for (const line of lines) {
+      globalLineNum += 1;
+      const prev = blocks.length > leafStartBlockIdx ? blocks[blocks.length - 1] : undefined;
+
+      if (prev) {
+        const lastLine = prev.lines[prev.lines.length - 1];
+        const verticalGap = line.ymin - lastLine.ymax;
+        const maxFont = Math.max(prev.avgFontH, line.avgFontH);
+        const minFont = Math.max(1, Math.min(prev.avgFontH, line.avgFontH));
+        const fontRatio = maxFont / minFont;
+
+        const closeVertically =
+          verticalGap >= -prev.avgFontH * 0.45 && verticalGap <= prev.avgFontH * 0.85;
+        const notTooLong = prev.lines.length < 22;
+
+        // Detect first-line indent starting a new paragraph inside the same column
+        const currIndent = line.xmin - colLeftX;
+        const lastIndent = lastLine.xmin - colLeftX;
+        const isNewIndentedParagraph =
+          currIndent >= minFont * 0.72 &&
+          lastIndent < minFont * 0.45 &&
+          (lastLine.xmax - lastLine.xmin < colWidth * 0.9 ||
+            /[.!?。！？:]$/.test(lastLine.text.trim()));
+
+        // Detect short terminating line (end of paragraph, heading, or stat line)
+        const prevEndedShortLine =
+          lastLine.xmax - lastLine.xmin < colWidth * 0.76 &&
+          /[.!?。！？:]$/.test(lastLine.text.trim());
+
+        // Detect standalone heading/short label before or after body text
+        const prevLooksLikeHeading =
+          prev.lines.length === 1 &&
+          lastLine.text.trim().length <= 64 &&
+          !/[,;]$/.test(lastLine.text.trim()) &&
+          (lastLine.text.trim() === lastLine.text.trim().toUpperCase() ||
+            /^\d+\.\s+[A-Z]/.test(lastLine.text.trim())) &&
+          /[A-Za-zÀ-ÿ]/.test(lastLine.text);
+
+        if (
+          closeVertically &&
+          fontRatio < 1.2 &&
+          notTooLong &&
+          !isNewIndentedParagraph &&
+          !prevEndedShortLine &&
+          !prevLooksLikeHeading
+        ) {
+          prev.lines.push(line);
+          prev.endLine = globalLineNum;
+          prev.xmin = Math.min(prev.xmin, line.xmin);
+          prev.ymin = Math.min(prev.ymin, line.ymin);
+          prev.xmax = Math.max(prev.xmax, line.xmax);
+          prev.ymax = Math.max(prev.ymax, line.ymax);
+          continue;
+        }
       }
-    }
 
-    blocks.push({
-      lines: [line],
-      startLine: lineNum,
-      endLine: lineNum,
-      xmin: line.xmin,
-      ymin: line.ymin,
-      xmax: line.xmax,
-      ymax: line.ymax,
-      avgFontH: line.avgFontH,
-    });
-  });
+      blocks.push({
+        lines: [line],
+        startLine: globalLineNum,
+        endLine: globalLineNum,
+        xmin: line.xmin,
+        ymin: line.ymin,
+        xmax: line.xmax,
+        ymax: line.ymax,
+        avgFontH: line.avgFontH,
+      });
+    }
+  }
 
   return blocks.map((block, idx) => {
-    const joinedText = block.lines
-      .map((l) => l.text.trim())
-      .filter(Boolean)
-      .join(" ")
-      .replace(/-\s+/g, "");
+    const joinedText = joinLinesPreservingHyphens(block.lines);
 
     const box2d: [number, number, number, number] = [
       clampNorm((block.ymin / pageH) * 1000),

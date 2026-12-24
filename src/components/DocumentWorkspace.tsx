@@ -325,7 +325,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
   const runCadencedAutoTranslation = async (
     initialProject: TranslationProject,
-    source?: LoadedDocumentSource
+    source?: LoadedDocumentSource,
+    overrideRange?: { startPage: number; endPage: number }
   ) => {
     if (runningProjectId) return;
 
@@ -345,13 +346,15 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       updatedAt: Date.now(),
     };
 
-    const rangeTotalPages = Math.max(1, working.endPage - working.startPage + 1);
+    const rangeStart = overrideRange ? overrideRange.startPage : working.startPage;
+    const rangeEnd = overrideRange ? overrideRange.endPage : working.endPage;
+    const rangeTotalPages = Math.max(1, rangeEnd - rangeStart + 1);
     const delayMs = CADENCE_DELAY_MS[working.cadence] ?? 260;
 
     try {
       await onSaveProject(working);
 
-      for (let pageNumber = working.startPage; pageNumber <= working.endPage; pageNumber++) {
+      for (let pageNumber = rangeStart; pageNumber <= rangeEnd; pageNumber++) {
         if (pauseRequestedRef.current || controller.signal.aborted) {
           working = {
             ...working,
@@ -391,7 +394,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           continue;
         }
 
-        const stepNum = pageNumber - working.startPage + 1;
+        const stepNum = pageNumber - rangeStart + 1;
         const effectiveSourceLang = (working.confirmedSourceLanguage ||
           working.sourceLanguage ||
           "auto") as LanguageCode;
@@ -503,7 +506,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             !working.confirmedSourceLanguage &&
             working.sourceLanguage === "auto" &&
             mtResponse.detectedLanguage.needsConfirmation &&
-            pageNumber < working.endPage;
+            pageNumber < rangeEnd;
 
           working = {
             ...working,
@@ -523,7 +526,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             return;
           }
 
-          if (pageNumber < working.endPage && delayMs > 0) {
+          if (pageNumber < rangeEnd && delayMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, delayMs));
           }
           continue;
@@ -541,14 +544,22 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         await onSaveProject(working);
         setSelectedPageNum(pageNumber);
 
-        if (pageNumber < working.endPage && delayMs > 0) {
+        if (pageNumber < rangeEnd && delayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, delayMs));
         }
       }
 
+      const hasPendingInFullRange = working.pages.some(
+        (p) =>
+          p.pageNumber >= working.startPage &&
+          p.pageNumber <= working.endPage &&
+          !p.illustrationOnly &&
+          p.status !== "done"
+      );
+
       working = {
         ...working,
-        status: "completed",
+        status: hasPendingInFullRange ? "paused" : "completed",
         pendingLanguageCheck: undefined,
         errorMessage: undefined,
         updatedAt: Date.now(),
@@ -1007,6 +1018,34 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       setEditingSegmentId(null);
       setImageViewMode("side_by_side");
     }
+  };
+
+  const handleRetranslatePage = async (page: TranslatedPage) => {
+    if (!activeProject || isRunningThisProject || page.illustrationOnly) return;
+    const source = sourcesRef.current.get(activeProject.id);
+    if (!source) {
+      setAutoRunError(
+        `Reanexe o arquivo original (${activeProject.fileName}) para retraduzir a página ${page.pageNumber} com o novo layout de colunas.`
+      );
+      return;
+    }
+
+    const pages = activeProject.pages.map((p) =>
+      p.pageNumber === page.pageNumber
+        ? { ...p, status: "pending" as const, segments: [], errorMessage: undefined }
+        : p
+    );
+    const resetProject: TranslationProject = {
+      ...activeProject,
+      pages,
+      processedPages: pages.filter((p) => p.status === "done").length,
+      updatedAt: Date.now(),
+    };
+    setEditingSegmentId(null);
+    await runCadencedAutoTranslation(resetProject, source, {
+      startPage: page.pageNumber,
+      endPage: page.pageNumber,
+    });
   };
 
   const handleOpenInlineEdit = (segment: TranslatedSegment) => {
@@ -1840,6 +1879,23 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {currentPage && !currentPage.illustrationOnly && currentPage.status === "done" && (
+                <button
+                  type="button"
+                  disabled={isRunningThisProject || !hasSourceAttached}
+                  title={
+                    hasSourceAttached
+                      ? "Reextrair colunas e retraduzir apenas esta página"
+                      : "Reanexe o arquivo original para retraduzir esta página"
+                  }
+                  onClick={() => void handleRetranslatePage(currentPage)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Retraduzir página</span>
+                </button>
+              )}
+
               {currentPage && (
                 <button
                   type="button"
@@ -2019,13 +2075,18 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                               style={{
                                 top: `${ymin / 10}%`,
                                 left: `${xmin / 10}%`,
-                                width: `${Math.max(isDocText ? 4 : 8, (xmax - xmin) / 10)}%`,
-                                minHeight: `${Math.max(isDocText ? 2 : 4, (ymax - ymin) / 10)}%`,
+                                width: `${Math.max(isDocText ? 2 : 8, (xmax - xmin) / 10)}%`,
+                                height: isDocText
+                                  ? `${Math.max(1.5, (ymax - ymin) / 10)}%`
+                                  : undefined,
+                                minHeight: isDocText
+                                  ? undefined
+                                  : `${Math.max(4, (ymax - ymin) / 10)}%`,
                               }}
                               className={`absolute flex transition-all overflow-hidden ${
                                 imageViewMode === "overlay"
                                   ? isDocText
-                                    ? "items-start justify-start bg-white/98 px-1 py-0.5 text-left text-[10px] leading-snug text-slate-900"
+                                    ? "items-start justify-start bg-white/98 px-0.5 py-0 text-left text-[8.5px] leading-[1.12] text-slate-900"
                                     : "items-center justify-center rounded border border-slate-900/20 bg-white/95 px-1.5 py-1 text-center text-[11px] font-semibold leading-tight text-slate-900 shadow-sm"
                                   : isHovered
                                   ? "border-2 border-indigo-600 bg-indigo-500/15 rounded"

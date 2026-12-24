@@ -152,17 +152,65 @@ export async function runLocalOcrOnImage(
     }
   }
 
-  // Sort reading order
+  // Sort reading order: RTL/LTR bands for manga, column-aware top-to-bottom for documents
   const isRtlManga = options.isManga && options.readingDirection !== "ltr_comic";
-  rawBlocks.sort((a, b) => {
-    const [ay0, ax0] = a.box2d;
-    const [by0, bx0] = b.box2d;
-    // Same horizontal band if Y starts within 8% of page height
-    if (Math.abs(ay0 - by0) < 80) {
-      return isRtlManga ? bx0 - ax0 : ax0 - bx0;
+  if (options.isManga) {
+    rawBlocks.sort((a, b) => {
+      const [ay0, ax0] = a.box2d;
+      const [by0, bx0] = b.box2d;
+      if (Math.abs(ay0 - by0) < 80) {
+        return isRtlManga ? bx0 - ax0 : ax0 - bx0;
+      }
+      return ay0 - by0;
+    });
+  } else if (rawBlocks.length > 1) {
+    // Group non-wide document blocks into left-to-right column lanes using box centers/overlaps
+    const wide = rawBlocks.filter((b) => b.box2d[3] - b.box2d[1] > 520);
+    const narrow = rawBlocks.filter((b) => b.box2d[3] - b.box2d[1] <= 520);
+
+    if (narrow.length >= 2) {
+      // Find column horizontal intervals from overlapping narrow blocks
+      const sortedByX = [...narrow].sort((a, b) => a.box2d[1] - b.box2d[1]);
+      const xClusters: Array<{ xmin: number; xmax: number; items: RawOcrBlock[] }> = [];
+      for (const blk of sortedByX) {
+        const [, bx0, , bx1] = blk.box2d;
+        const match = xClusters.find((c) => {
+          const overlap = Math.min(c.xmax, bx1) - Math.max(c.xmin, bx0);
+          const minW = Math.max(1, Math.min(c.xmax - c.xmin, bx1 - bx0));
+          return overlap > minW * 0.35;
+        });
+        if (match) {
+          match.xmin = Math.min(match.xmin, bx0);
+          match.xmax = Math.max(match.xmax, bx1);
+          match.items.push(blk);
+        } else {
+          xClusters.push({ xmin: bx0, xmax: bx1, items: [blk] });
+        }
+      }
+
+      if (xClusters.length >= 2) {
+        xClusters.sort((a, b) => a.xmin - b.xmin);
+        wide.sort((a, b) => a.box2d[0] - b.box2d[0]);
+        const colTopMin = Math.min(...narrow.map((b) => b.box2d[0]));
+        const colBotMax = Math.max(...narrow.map((b) => b.box2d[2]));
+        const headers = wide.filter((b) => b.box2d[0] < colTopMin);
+        const footers = wide.filter((b) => b.box2d[0] > colBotMax);
+        const midWide = wide.filter((b) => b.box2d[0] >= colTopMin && b.box2d[0] <= colBotMax);
+
+        const ordered: RawOcrBlock[] = [
+          ...headers,
+          ...xClusters.flatMap((c) => c.items.sort((a, b) => a.box2d[0] - b.box2d[0])),
+          ...midWide,
+          ...footers,
+        ];
+        rawBlocks.splice(0, rawBlocks.length, ...ordered);
+      } else {
+        rawBlocks.sort((a, b) => a.box2d[0] - b.box2d[0] || a.box2d[1] - b.box2d[1]);
+      }
+    } else {
+      rawBlocks.sort((a, b) => a.box2d[0] - b.box2d[0] || a.box2d[1] - b.box2d[1]);
     }
-    return ay0 - by0;
-  });
+  }
 
   let lineCursor = 1;
   const chunks: ParagraphChunk[] = rawBlocks.map((item, idx) => {
