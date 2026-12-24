@@ -234,7 +234,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const [exportError, setExportError] = useState<string | null>(null);
   const [reattachError, setReattachError] = useState<string | null>(null);
   const [reattaching, setReattaching] = useState(false);
-  const [exportPartial, setExportPartial] = useState(true);
+  const [exportPartial, setExportPartial] = useState(false);
 
   // Cleanup active document sources and OCR workers on unmount
   useEffect(() => {
@@ -296,6 +296,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
     pauseRequestedRef.current = false;
     setAutoRunError(null);
+    setExportPartial(true);
     setRunningProjectId(initialProject.id);
 
     const controller = new AbortController();
@@ -1419,12 +1420,21 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                       <span>{exportStatus}</span>
                     </span>
                   ) : (
-                    <span>
-                      {translatedSegmentCount} de {segmentCount} trechos traduzidos ·{" "}
-                      {approvedCount} aprovados na revisão.
-                      {(activeProject.kind === "pdf_auto" || activeProject.kind === "pdf_scan") &&
-                        " O PDF mantém diagramação e imagens originais com texto OCR atualizado."}
-                    </span>
+                    <div className="space-y-0.5">
+                      <span>
+                        {approvedCount} de {segmentCount} trechos aprovados.
+                      </span>
+                      {translatedSegmentCount > approvedCount && (
+                        <span className="ml-1.5 text-slate-500">
+                          ({translatedSegmentCount} traduzidos no total)
+                        </span>
+                      )}
+                      {(activeProject.kind === "pdf_auto" || activeProject.kind === "pdf_scan") && (
+                        <span className="block text-[11px] text-slate-500">
+                          O PDF mantém diagramação e imagens originais com texto OCR atualizado.
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
 
