@@ -139,12 +139,14 @@ export async function renderTranslatedImageOverlay(
   });
 
   const canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth || img.width;
-  canvas.height = img.naturalHeight || img.height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("Canvas indisponível.");
+  try {
+    canvas.width = img.naturalWidth || img.width;
+    canvas.height = img.naturalHeight || img.height;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("Canvas indisponível.");
 
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    img.src = "";
 
   for (const seg of segments) {
     if (!seg.box2d || seg.box2d.length < 4) continue;
@@ -273,10 +275,12 @@ export async function renderTranslatedImageOverlay(
     ctx.restore();
   }
 
-  const out = canvas.toDataURL(outputMime, quality);
-  canvas.width = 0;
-  canvas.height = 0;
-  return out;
+    return canvas.toDataURL(outputMime, quality);
+  } finally {
+    img.src = "";
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 export async function createSampleJapaneseMangaFile(): Promise<File> {

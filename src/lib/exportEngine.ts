@@ -1,3 +1,4 @@
+import { Capacitor } from "@capacitor/core";
 import { downloadFile } from "./download";
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { jsPDF } from "jspdf";
@@ -34,15 +35,36 @@ function dataUrlToUint8Array(dataUrl: string): Uint8Array {
   return bytes;
 }
 
+async function measureImageDimensions(
+  src: string,
+  errorLabel: string
+): Promise<{ w: number; h: number }> {
+  return new Promise<{ w: number; h: number }>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const dims = { w: img.naturalWidth || 1240, h: img.naturalHeight || 1754 };
+      img.src = "";
+      resolve(dims);
+    };
+    img.onerror = () => {
+      img.src = "";
+      reject(new Error(errorLabel));
+    };
+    img.src = src;
+  });
+}
+
 async function getRawPageVisualDataUrl(
   page: TranslatedPage,
-  source?: LoadedDocumentSource
+  source?: LoadedDocumentSource,
+  maxDimension = 1800,
+  quality = 0.9
 ): Promise<string | null> {
-  // Prefer rendering fresh high-DPI page directly from the live PDF source when available
+  // Prefer rendering fresh page directly from the live PDF source when available
   if (source?.pdfDoc) {
     const pdfPage = await source.pdfDoc.getPage(page.pageNumber);
     try {
-      return await renderPdfPageToDataUrl(pdfPage, 1800, 0.9);
+      return await renderPdfPageToDataUrl(pdfPage, maxDimension, quality);
     } finally {
       pdfPage.cleanup();
     }
@@ -51,7 +73,7 @@ async function getRawPageVisualDataUrl(
   if (source?.kind === "manga_image" && source.imageFiles) {
     const file = source.imageFiles[page.pageNumber - 1];
     if (file) {
-      return fileToOptimizedJpegDataUrl(file, 1800, 0.9);
+      return fileToOptimizedJpegDataUrl(file, maxDimension, quality);
     }
   }
 
@@ -309,12 +331,20 @@ function embedInvisibleOcrLayer(
 export async function exportTranslatedPdf(
   project: TranslationProject,
   source?: LoadedDocumentSource,
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  onStatusMessage?: (message: string) => void
 ): Promise<void> {
   const donePages = project.pages.filter((p) => p.status === "done");
   if (donePages.length === 0) {
     throw new Error("Nenhuma página traduzida disponível para exportar.");
   }
+
+  const isNative = Capacitor.isNativePlatform();
+  const useCompactQuality = isNative || donePages.length > 25;
+  const maxDim = useCompactQuality ? 1350 : 1800;
+  const rawQuality = useCompactQuality ? 0.8 : 0.9;
+  const outQuality = useCompactQuality ? 0.8 : 0.91;
+  const yieldDelayMs = isNative ? 8 : 0;
 
   let pdf: jsPDF | null = null;
 
@@ -324,15 +354,12 @@ export async function exportTranslatedPdf(
 
     // Illustration-only pages: keep original artwork untouched (no overlay, no OCR layer)
     if (page.illustrationOnly) {
-      const rawArtworkUrl = await getRawPageVisualDataUrl(page, source);
+      const rawArtworkUrl = await getRawPageVisualDataUrl(page, source, maxDim, rawQuality);
       if (rawArtworkUrl) {
-        const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
-          const img = new Image();
-          img.onload = () =>
-            resolve({ w: img.naturalWidth || 1240, h: img.naturalHeight || 1754 });
-          img.onerror = () => reject(new Error("Falha ao medir ilustração para PDF."));
-          img.src = rawArtworkUrl;
-        });
+        const dims = await measureImageDimensions(
+          rawArtworkUrl,
+          "Falha ao medir ilustração para PDF."
+        );
 
         const orientation = dims.w > dims.h ? "landscape" : "portrait";
         const ptW = Math.round(dims.w * 0.48);
@@ -350,15 +377,16 @@ export async function exportTranslatedPdf(
         }
 
         const format = rawArtworkUrl.startsWith("data:image/png") ? "PNG" : "JPEG";
-        pdf.addImage(rawArtworkUrl, format, 0, 0, ptW, ptH, undefined, "FAST");
+        const bytes = dataUrlToUint8Array(rawArtworkUrl);
+        pdf.addImage(bytes, format, 0, 0, ptW, ptH, `p${page.pageNumber}`, "NONE");
       }
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, yieldDelayMs));
       continue;
     }
 
     const hasPositionedRegions = page.segments.some((segment) => Boolean(segment.box2d));
     const rawVisualUrl = hasPositionedRegions
-      ? await getRawPageVisualDataUrl(page, source)
+      ? await getRawPageVisualDataUrl(page, source, maxDim, rawQuality)
       : null;
 
     // Layout-preserving PDF / Scanned PDF / Manga path:
@@ -369,15 +397,13 @@ export async function exportTranslatedPdf(
         rawVisualUrl,
         page.segments,
         "image/jpeg",
-        0.91
+        outQuality
       );
 
-      const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve({ w: img.naturalWidth || 1240, h: img.naturalHeight || 1754 });
-        img.onerror = () => reject(new Error("Falha ao medir página para PDF."));
-        img.src = composited;
-      });
+      const dims = await measureImageDimensions(
+        composited,
+        "Falha ao medir página para PDF."
+      );
 
       const orientation = dims.w > dims.h ? "landscape" : "portrait";
       const ptW = Math.round(dims.w * 0.48);
@@ -394,10 +420,11 @@ export async function exportTranslatedPdf(
         pdf.addPage([ptW, ptH], orientation);
       }
 
-      pdf.addImage(composited, "JPEG", 0, 0, ptW, ptH, undefined, "FAST");
+      const bytes = dataUrlToUint8Array(composited);
+      pdf.addImage(bytes, "JPEG", 0, 0, ptW, ptH, `p${page.pageNumber}`, "NONE");
       embedInvisibleOcrLayer(pdf, page.segments, ptW, ptH);
 
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, yieldDelayMs));
       continue;
     }
 
@@ -409,18 +436,17 @@ export async function exportTranslatedPdf(
       if (pdf) pdf.addPage("a4", "portrait");
       else pdf = new jsPDF({ unit: "pt", format: "a4", compress: true });
       appendSearchablePage(pdf, page);
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, yieldDelayMs));
       continue;
     }
 
     const sheetDataUrls = renderTextPageToDataUrls(project.title, page);
-    for (const dataUrl of sheetDataUrls) {
-      const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve({ w: img.naturalWidth || 1240, h: img.naturalHeight || 1754 });
-        img.onerror = () => reject(new Error("Falha ao medir página para PDF."));
-        img.src = dataUrl;
-      });
+    for (let sIdx = 0; sIdx < sheetDataUrls.length; sIdx++) {
+      const dataUrl = sheetDataUrls[sIdx];
+      const dims = await measureImageDimensions(
+        dataUrl,
+        "Falha ao medir página para PDF."
+      );
 
       const orientation = dims.w > dims.h ? "landscape" : "portrait";
       const ptW = Math.round(dims.w * 0.48);
@@ -437,29 +463,50 @@ export async function exportTranslatedPdf(
         pdf.addPage([ptW, ptH], orientation);
       }
 
-      pdf.addImage(dataUrl, "JPEG", 0, 0, ptW, ptH, undefined, "FAST");
+      const bytes = dataUrlToUint8Array(dataUrl);
+      pdf.addImage(bytes, "JPEG", 0, 0, ptW, ptH, `p${page.pageNumber}s${sIdx}`, "NONE");
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, yieldDelayMs));
   }
 
   if (!pdf) {
     throw new Error("Não foi possível gerar páginas para o PDF.");
   }
 
+  onStatusMessage?.("Finalizando arquivo PDF...");
+  await new Promise((resolve) => setTimeout(resolve, 16));
   const blob = pdf.output("blob");
-  await downloadFile(blob, `${sanitizeFilename(project.title)}-traduzido.pdf`);
+  pdf = null;
+
+  await downloadFile(
+    blob,
+    `${sanitizeFilename(project.title)}-traduzido.pdf`,
+    (written, total) => {
+      if (total > 0) {
+        const pct = Math.min(100, Math.round((written / total) * 100));
+        onStatusMessage?.(`Salvando PDF no dispositivo (${pct}%)...`);
+      }
+    }
+  );
 }
 
 export async function exportTranslatedImagesZip(
   project: TranslationProject,
   source?: LoadedDocumentSource,
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  onStatusMessage?: (message: string) => void
 ): Promise<void> {
   const donePages = project.pages.filter((p) => p.status === "done");
   if (donePages.length === 0) {
     throw new Error("Nenhuma página traduzida disponível para montar a pasta.");
   }
+
+  const isNative = Capacitor.isNativePlatform();
+  const useJpegForLarge = isNative || donePages.length > 25;
+  const maxDim = useJpegForLarge ? 1400 : 1800;
+  const quality = useJpegForLarge ? 0.82 : 0.9;
+  const yieldDelayMs = isNative ? 8 : 0;
 
   const zip = new JSZip();
   const folderName = `${sanitizeFilename(project.title)}_traduzido`;
@@ -471,7 +518,6 @@ export async function exportTranslatedImagesZip(
   )} -> ${getLanguageLabel(project.targetLanguage)}\n\n`;
 
   const padLen = Math.max(3, String(project.totalPages).length);
-  const useJpegForLarge = donePages.length > 25;
 
   for (let i = 0; i < donePages.length; i++) {
     const page = donePages[i];
@@ -480,7 +526,7 @@ export async function exportTranslatedImagesZip(
     const pageIndexLabel = String(page.pageNumber).padStart(padLen, "0");
 
     if (page.illustrationOnly) {
-      const rawArtworkUrl = await getRawPageVisualDataUrl(page, source);
+      const rawArtworkUrl = await getRawPageVisualDataUrl(page, source, maxDim, quality);
       if (rawArtworkUrl) {
         const ext = rawArtworkUrl.startsWith("data:image/png") ? "png" : "jpg";
         folder.file(
@@ -488,7 +534,7 @@ export async function exportTranslatedImagesZip(
           dataUrlToUint8Array(rawArtworkUrl)
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, yieldDelayMs));
       continue;
     }
 
@@ -498,12 +544,12 @@ export async function exportTranslatedImagesZip(
     }
 
     const rawUrl = page.segments.some((segment) => segment.box2d)
-      ? await getRawPageVisualDataUrl(page, source)
+      ? await getRawPageVisualDataUrl(page, source, maxDim, quality)
       : undefined;
     if (rawUrl) {
       const mime = useJpegForLarge ? "image/jpeg" : "image/png";
       const ext = useJpegForLarge ? "jpg" : "png";
-      const composited = await renderTranslatedImageOverlay(rawUrl, page.segments, mime, 0.92);
+      const composited = await renderTranslatedImageOverlay(rawUrl, page.segments, mime, quality);
       folder.file(`pagina-${pageIndexLabel}-traduzida.${ext}`, dataUrlToUint8Array(composited));
     } else {
       const sheets = renderTextPageToDataUrls(project.title, page);
@@ -516,11 +562,18 @@ export async function exportTranslatedImagesZip(
       });
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, yieldDelayMs));
   }
 
   folder.file("traducao-completa.txt", textSummary);
 
-  const zipBlob = await zip.generateAsync({ type: "blob" });
-  await downloadFile(zipBlob, `${folderName}.zip`);
+  onStatusMessage?.("Compactando pasta ZIP...");
+  await new Promise((resolve) => setTimeout(resolve, 16));
+  const zipBlob = await zip.generateAsync({ type: "blob", compression: "STORE" });
+  await downloadFile(zipBlob, `${folderName}.zip`, (written, total) => {
+    if (total > 0) {
+      const pct = Math.min(100, Math.round((written / total) * 100));
+      onStatusMessage?.(`Salvando ZIP no dispositivo (${pct}%)...`);
+    }
+  });
 }

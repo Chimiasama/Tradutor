@@ -267,7 +267,7 @@ export async function renderPdfPageToDataUrl(
   const baseViewport = pdfPage.getViewport({ scale: 1 });
   const targetScale = Math.min(
     2.2,
-    Math.max(1.2, maxDimension / Math.max(baseViewport.width, baseViewport.height))
+    Math.max(0.8, maxDimension / Math.max(baseViewport.width, baseViewport.height))
   );
   const viewport = pdfPage.getViewport({ scale: targetScale });
 

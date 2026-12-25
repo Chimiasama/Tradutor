@@ -877,9 +877,14 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       setExportStatus("Montando PDF traduzido (preservando diagramação e imagens)...");
       try {
         const source = sourcesRef.current.get(activeProject.id);
-        await exportTranslatedPdf(exportProject, source, (cur, tot) => {
-          setExportStatus(`Montando PDF traduzido: página ${cur} de ${tot}...`);
-        });
+        await exportTranslatedPdf(
+          exportProject,
+          source,
+          (cur, tot) => {
+            setExportStatus(`Montando PDF traduzido: página ${cur} de ${tot}...`);
+          },
+          (msg) => setExportStatus(msg)
+        );
       } catch (err) {
         setExportError(err instanceof Error ? err.message : "Erro ao gerar PDF traduzido.");
       } finally {
@@ -892,9 +897,14 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       setExportStatus("Montando pasta de imagens (.zip)...");
       try {
         const source = sourcesRef.current.get(activeProject.id);
-        await exportTranslatedImagesZip(exportProject, source, (cur, tot) => {
-          setExportStatus(`Montando pasta de imagens: página ${cur} de ${tot}...`);
-        });
+        await exportTranslatedImagesZip(
+          exportProject,
+          source,
+          (cur, tot) => {
+            setExportStatus(`Montando pasta de imagens: página ${cur} de ${tot}...`);
+          },
+          (msg) => setExportStatus(msg)
+        );
       } catch (err) {
         setExportError(err instanceof Error ? err.message : "Erro ao gerar pasta ZIP.");
       } finally {
