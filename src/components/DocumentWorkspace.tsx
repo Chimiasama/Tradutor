@@ -1,3 +1,8 @@
+import {
+  startBackgroundKeepAlive,
+  stopBackgroundKeepAlive,
+  updateBackgroundKeepAlive,
+} from "../lib/backgroundKeepAlive";
 import { downloadFile } from "../lib/download";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -351,6 +356,11 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     const rangeTotalPages = Math.max(1, rangeEnd - rangeStart + 1);
     const delayMs = CADENCE_DELAY_MS[working.cadence] ?? 260;
 
+    void startBackgroundKeepAlive(
+      `Traduzindo: ${working.title}`,
+      `Iniciando página ${rangeStart} de ${rangeEnd}...`
+    );
+
     try {
       await onSaveProject(working);
 
@@ -395,6 +405,10 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         }
 
         const stepNum = pageNumber - rangeStart + 1;
+        void updateBackgroundKeepAlive(
+          `Traduzindo: ${working.title}`,
+          `Página ${pageNumber} (${stepNum}/${rangeTotalPages})`
+        );
         const effectiveSourceLang = (working.confirmedSourceLanguage ||
           working.sourceLanguage ||
           "auto") as LanguageCode;
@@ -582,6 +596,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         await onSaveProject(working);
       }
     } finally {
+      void stopBackgroundKeepAlive();
       abortControllerRef.current = null;
       setRunningProjectId(null);
       setAutoProgressNote(null);
@@ -875,19 +890,32 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
     if (format === "pdf") {
       setExportStatus("Montando PDF traduzido (preservando diagramação e imagens)...");
+      void startBackgroundKeepAlive(
+        `Gerando PDF: ${exportProject.title}`,
+        "Preparando páginas traduzidas..."
+      );
       try {
         const source = sourcesRef.current.get(activeProject.id);
         await exportTranslatedPdf(
           exportProject,
           source,
           (cur, tot) => {
-            setExportStatus(`Montando PDF traduzido: página ${cur} de ${tot}...`);
+            const status = `Montando PDF traduzido: página ${cur} de ${tot}...`;
+            setExportStatus(status);
+            void updateBackgroundKeepAlive(
+              `Gerando PDF: ${exportProject.title}`,
+              `Página ${cur} de ${tot}`
+            );
           },
-          (msg) => setExportStatus(msg)
+          (msg) => {
+            setExportStatus(msg);
+            void updateBackgroundKeepAlive(`Gerando PDF: ${exportProject.title}`, msg);
+          }
         );
       } catch (err) {
         setExportError(err instanceof Error ? err.message : "Erro ao gerar PDF traduzido.");
       } finally {
+        void stopBackgroundKeepAlive();
         setExportStatus(null);
       }
       return;
@@ -895,19 +923,32 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
     if (format === "zip") {
       setExportStatus("Montando pasta de imagens (.zip)...");
+      void startBackgroundKeepAlive(
+        `Gerando ZIP: ${exportProject.title}`,
+        "Preparando imagens traduzidas..."
+      );
       try {
         const source = sourcesRef.current.get(activeProject.id);
         await exportTranslatedImagesZip(
           exportProject,
           source,
           (cur, tot) => {
-            setExportStatus(`Montando pasta de imagens: página ${cur} de ${tot}...`);
+            const status = `Montando pasta de imagens: página ${cur} de ${tot}...`;
+            setExportStatus(status);
+            void updateBackgroundKeepAlive(
+              `Gerando ZIP: ${exportProject.title}`,
+              `Página ${cur} de ${tot}`
+            );
           },
-          (msg) => setExportStatus(msg)
+          (msg) => {
+            setExportStatus(msg);
+            void updateBackgroundKeepAlive(`Gerando ZIP: ${exportProject.title}`, msg);
+          }
         );
       } catch (err) {
         setExportError(err instanceof Error ? err.message : "Erro ao gerar pasta ZIP.");
       } finally {
+        void stopBackgroundKeepAlive();
         setExportStatus(null);
       }
       return;

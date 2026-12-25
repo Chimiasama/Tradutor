@@ -148,88 +148,168 @@ export async function renderTranslatedImageOverlay(
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     img.src = "";
 
-  for (const seg of segments) {
-    if (!seg.box2d || seg.box2d.length < 4) continue;
+    interface PreparedDocBlock {
+      seg: TranslatedSegment;
+      textToDraw: string;
+      rawX: number;
+      rawY: number;
+      rawW: number;
+      rawH: number;
+      eraseX: number;
+      eraseY: number;
+      eraseW: number;
+      eraseH: number;
+      fillCss: string;
+      inkCss: string;
+      origLines: number;
+    }
 
-    const textToDraw = (
-      seg.editedTranslation !== undefined ? seg.editedTranslation : seg.translatedText
-    ).trim();
-    if (!textToDraw) continue;
+    const docBlocks: PreparedDocBlock[] = [];
+    const overlaySegments: TranslatedSegment[] = [];
 
-    const [ymin, xmin, ymax, xmax] = seg.box2d;
-    const rawX = (xmin / 1000) * canvas.width;
-    const rawY = (ymin / 1000) * canvas.height;
-    const rawW = ((xmax - xmin) / 1000) * canvas.width;
-    const rawH = ((ymax - ymin) / 1000) * canvas.height;
+    const padEraseX = Math.max(1, Math.round(canvas.width * 0.001));
+    const padEraseY = Math.max(1, Math.round(canvas.height * 0.0009));
 
-    const isDocumentText = seg.regionType === "document_text";
+    for (const seg of segments) {
+      if (!seg.box2d || seg.box2d.length < 4) continue;
+      if (seg.regionType === "document_text") {
+        const textToDraw = (
+          seg.editedTranslation !== undefined ? seg.editedTranslation : seg.translatedText
+        ).trim();
+        if (!textToDraw) continue;
 
-    if (isDocumentText) {
-      // Seamless layout-preserving text replacement for PDFs and scanned documents
-      const padEraseX = Math.max(1, Math.round(canvas.width * 0.0012));
-      const padEraseY = Math.max(1, Math.round(canvas.height * 0.0012));
-      const x = Math.max(0, rawX - padEraseX);
-      const y = Math.max(0, rawY - padEraseY);
-      const w = Math.min(canvas.width - x, Math.max(16, rawW + padEraseX * 2));
-      const h = Math.min(canvas.height - y, Math.max(10, rawH + padEraseY * 2));
+        const [ymin, xmin, ymax, xmax] = seg.box2d;
+        const rawX = (xmin / 1000) * canvas.width;
+        const rawY = (ymin / 1000) * canvas.height;
+        const rawW = Math.max(12, ((xmax - xmin) / 1000) * canvas.width);
+        const rawH = Math.max(8, ((ymax - ymin) / 1000) * canvas.height);
 
-      const { fillCss, inkCss } = sampleLocalBackground(
-        ctx,
-        rawX,
-        rawY,
-        Math.max(12, rawW),
-        Math.max(10, rawH),
-        canvas.width,
-        canvas.height
-      );
+        const eraseX = Math.max(0, rawX - padEraseX);
+        const eraseY = Math.max(0, rawY - padEraseY);
+        const eraseW = Math.min(canvas.width - eraseX, rawW + padEraseX * 2);
+        const eraseH = Math.min(canvas.height - eraseY, rawH + padEraseY * 2);
 
-      // Erase original text region with exact local page/panel background
-      ctx.save();
-      ctx.fillStyle = fillCss;
-      ctx.fillRect(x, y, w, h);
+        // Sample all backgrounds from the untouched original image before erasing anything.
+        const { fillCss, inkCss } = sampleLocalBackground(
+          ctx,
+          rawX,
+          rawY,
+          rawW,
+          rawH,
+          canvas.width,
+          canvas.height
+        );
 
-      // Clip text rendering strictly to this column box so translated prose never bleeds across gutters
-      ctx.beginPath();
-      ctx.rect(x, y, w, Math.min(canvas.height - y, h + padEraseY * 2));
-      ctx.clip();
+        docBlocks.push({
+          seg,
+          textToDraw,
+          rawX,
+          rawY,
+          rawW,
+          rawH,
+          eraseX,
+          eraseY,
+          eraseW,
+          eraseH,
+          fillCss,
+          inkCss,
+          origLines: estimateOriginalLineCount(seg.lineRange),
+        });
+      } else {
+        overlaySegments.push(seg);
+      }
+    }
 
-      const origLines = estimateOriginalLineCount(seg.lineRange);
-      const estimatedLineH = Math.max(9, rawH / origLines);
-      let fontSize = Math.max(7, Math.min(46, Math.round(estimatedLineH * 0.78)));
-      const innerW = Math.max(14, w - 2);
-      const maxAllowedH = h + Math.max(2, padEraseY);
+    // Pass 1: erase all original document_text regions BEFORE drawing any translated text,
+    // so a lower row's background fill can never slice off the bottom half of the row above.
+    for (const b of docBlocks) {
+      ctx.fillStyle = b.fillCss;
+      ctx.fillRect(b.eraseX, b.eraseY, b.eraseW, b.eraseH);
+    }
 
-      const isHeadingLike = origLines === 1 && fontSize >= 18 && textToDraw.length <= 90;
-      const fontWeight = isHeadingLike ? "600" : "400";
-
-      let lines: string[] = [];
-      let lineRatio = 1.18;
-      while (fontSize >= 6.5) {
-        lineRatio = fontSize <= 11 ? 1.12 : 1.18;
-        ctx.font = `${fontWeight} ${fontSize}px "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-        lines = wrapCanvasText(ctx, textToDraw, innerW);
-        const totalH = lines.length * (fontSize * lineRatio);
-        if (totalH <= maxAllowedH || fontSize <= 6.5) break;
-        fontSize = Math.max(6.5, fontSize - 0.5);
+    // Pass 2: draw each translated block auto-fitted strictly inside its own non-overlapping box.
+    for (const b of docBlocks) {
+      let maxBottomY = Math.min(canvas.height, b.rawY + b.rawH);
+      for (const other of docBlocks) {
+        if (other === b) continue;
+        const overlapsX =
+          other.rawX < b.rawX + b.rawW - 2 && other.rawX + other.rawW > b.rawX + 2;
+        if (!overlapsX) continue;
+        // Cap vertical extent against the next row starting below this block's upper half.
+        if (other.rawY > b.rawY + 2 && other.rawY >= b.rawY + b.rawH * 0.55) {
+          maxBottomY = Math.min(maxBottomY, other.rawY - 0.5);
+        }
       }
 
-      const lineHeight = Math.max(7.5, fontSize * lineRatio);
-      const totalTextH = lines.length * lineHeight;
+      const safeFitH = Math.max(6, Math.min(b.rawH, maxBottomY - b.rawY));
+      const innerW = Math.max(12, b.rawW - 2);
+      const estimatedLineH = Math.max(7, safeFitH / b.origLines);
+      let initialFontSize = Math.max(5.5, Math.min(44, Math.round(estimatedLineH * 0.78 * 2) / 2));
+      if (b.origLines === 1 && safeFitH <= 28) {
+        initialFontSize = Math.min(
+          initialFontSize,
+          Math.max(5, Math.round(safeFitH * 0.72 * 2) / 2)
+        );
+      }
 
-      ctx.fillStyle = inkCss;
+      const isHeadingLike = b.origLines === 1 && initialFontSize >= 18 && b.textToDraw.length <= 90;
+      const fontWeight = isHeadingLike ? "600" : "400";
+      const minFontSize = 4.5;
+
+      let fontSize = initialFontSize;
+      let lines: string[] = [];
+      let lineRatio = 1.16;
+
+      while (fontSize >= minFontSize) {
+        lineRatio = fontSize <= 9.5 ? 1.08 : fontSize <= 13 ? 1.12 : 1.16;
+        ctx.font = `${fontWeight} ${fontSize}px "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        lines = wrapCanvasText(ctx, b.textToDraw, innerW);
+        const totalH = lines.length * (fontSize * lineRatio);
+        const maxLineW = lines.reduce((m, ln) => Math.max(m, ctx.measureText(ln).width), 0);
+        const fitsHeight = totalH <= safeFitH + 0.5;
+        const fitsWidth = maxLineW <= innerW + 0.5;
+        if ((fitsHeight && fitsWidth) || fontSize <= minFontSize) break;
+        fontSize = Math.max(minFontSize, fontSize - (fontSize > 8 ? 0.5 : 0.25));
+      }
+
+      const lineHeight = Math.max(5, fontSize * lineRatio);
+      const totalTextH = lines.length * lineHeight;
+      const descenderPad = Math.max(0.5, fontSize * 0.2);
+      const clipH = Math.max(safeFitH, Math.min(maxBottomY + descenderPad, b.rawY + safeFitH + descenderPad) - b.rawY);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(Math.max(0, b.rawX - 1), Math.max(0, b.rawY - 0.5), b.rawW + 2, clipH + 1);
+      ctx.clip();
+
+      ctx.fillStyle = b.inkCss;
       ctx.textBaseline = "top";
       ctx.textAlign = "left";
 
       const startY =
-        totalTextH <= h
-          ? y + Math.max(0.5, (h - totalTextH) / 2)
-          : y + 0.5;
+        totalTextH <= safeFitH
+          ? b.rawY + Math.max(0, (safeFitH - totalTextH) / 2)
+          : b.rawY;
       lines.forEach((line, idx) => {
-        ctx.fillText(line, x + 1, startY + idx * lineHeight);
+        ctx.fillText(line, b.rawX + 1, startY + idx * lineHeight);
       });
       ctx.restore();
-      continue;
     }
+
+    // Pass 3: Manga speech bubbles / narration boxes / custom drawn regions
+    for (const seg of overlaySegments) {
+      if (!seg.box2d || seg.box2d.length < 4) continue;
+
+      const textToDraw = (
+        seg.editedTranslation !== undefined ? seg.editedTranslation : seg.translatedText
+      ).trim();
+      if (!textToDraw) continue;
+
+      const [ymin, xmin, ymax, xmax] = seg.box2d;
+      const rawX = (xmin / 1000) * canvas.width;
+      const rawY = (ymin / 1000) * canvas.height;
+      const rawW = ((xmax - xmin) / 1000) * canvas.width;
+      const rawH = ((ymax - ymin) / 1000) * canvas.height;
 
     // Manga speech bubbles / narration boxes / custom drawn regions
     const x = Math.max(4, rawX);
