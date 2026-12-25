@@ -271,22 +271,42 @@ async function translateBatchViaClients5Nmt(
   }
 
   const url = `https://clients5.google.com/translate_a/t?${params.toString()}`;
-  const response = await fetchWithTimeout(
-    url,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
+  let response: Response | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    response = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+        },
+        body: form.toString(),
+        redirect: "error",
       },
-      body: form.toString(),
-      redirect: "error",
-    },
-    20000
-  );
+      20000
+    );
+    if (response.ok) break;
+    if (
+      attempt === 0 &&
+      (response.status === 429 ||
+        response.status === 502 ||
+        response.status === 503 ||
+        response.status === 504)
+    ) {
+      const retryAfterSec = Number(response.headers.get("retry-after"));
+      const waitMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(2500, retryAfterSec * 1000)
+          : 700;
+      await sleep(waitMs);
+      continue;
+    }
+    break;
+  }
 
-  if (!response.ok) {
-    throw new Error(`Clients5 NMT HTTP ${response.status}`);
+  if (!response || !response.ok) {
+    throw new Error(`Clients5 NMT HTTP ${response?.status ?? 0}`);
   }
 
   const data = (await response.json()) as unknown;

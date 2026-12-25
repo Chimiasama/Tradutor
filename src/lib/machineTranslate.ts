@@ -25,8 +25,6 @@ const LANGUAGE_NAMES: Record<string, string> = {
   it: "Italiano",
 };
 
-const BATCH_DELIMITER = "\n@@SEG_SPLIT_9821@@\n";
-
 function normalizeLanguageCode(raw: string | undefined): string {
   if (!raw) return "en";
   const lower = raw.toLowerCase();
@@ -153,44 +151,113 @@ function parseJsonPayload<T>(raw: unknown): T {
   return raw as T;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+class HttpStatusError extends Error {
+  status: number;
+  retryAfterMs?: number;
+  constructor(status: number, service: string, retryAfterMs?: number) {
+    super(`${service} HTTP ${status}`);
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function parseRetryAfterMs(headerVal: string | null | undefined): number | undefined {
+  if (!headerVal) return undefined;
+  const sec = Number(headerVal);
+  if (Number.isFinite(sec) && sec > 0) return Math.min(3000, sec * 1000);
+  return undefined;
+}
+
+async function fetchWithTimeoutLocal(
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal,
+  timeoutMs = 20000
+): Promise<Response> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  const onParentAbort = () => controller.abort();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    if (controller.signal.aborted) {
+      throw new Error("tempo esgotado");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
 async function httpGetJson<T>(
   url: string,
   params: Record<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  serviceLabel = "MT"
 ): Promise<{ status: number; data: T }> {
   if (signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
   }
 
+  const query = new URLSearchParams(params).toString();
+  const fullUrl = `${url}?${query}`;
+
+  // Try standard fetch first (sends real WebView/browser User-Agent & HTTP/2)
+  let fetchError: unknown;
+  try {
+    const res = await fetchWithTimeoutLocal(
+      fullUrl,
+      { method: "GET", headers: { Accept: "application/json" } },
+      signal,
+      18000
+    );
+    if (!res.ok) {
+      throw new HttpStatusError(
+        res.status,
+        serviceLabel,
+        parseRetryAfterMs(res.headers.get("retry-after"))
+      );
+    }
+    return { status: res.status, data: (await res.json()) as T };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    if (err instanceof HttpStatusError) throw err;
+    fetchError = err;
+  }
+
+  // Fallback to native CapacitorHttp on Android/iOS (bypasses any WebView CORS/proxy restriction)
   if (Capacitor.isNativePlatform()) {
     const res = await CapacitorHttp.get({
       url,
       params,
-      headers: {
-        Accept: "application/json",
-      },
+      headers: { Accept: "application/json" },
       connectTimeout: 15000,
-      readTimeout: 20000,
+      readTimeout: 22000,
+      disableRedirects: true,
     });
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
     if (res.status < 200 || res.status >= 300) {
-      throw new Error(`HTTP ${res.status}`);
+      const retryHeader = res.headers?.["Retry-After"] || res.headers?.["retry-after"];
+      throw new HttpStatusError(res.status, serviceLabel, parseRetryAfterMs(retryHeader));
     }
     return { status: res.status, data: parseJsonPayload<T>(res.data) };
   }
 
-  const query = new URLSearchParams(params).toString();
-  const res = await fetch(`${url}?${query}`, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
-  }
-  return { status: res.status, data: (await res.json()) as T };
+  throw fetchError instanceof Error ? fetchError : new Error(`${serviceLabel} falha de rede`);
 }
 
 async function directGoogleClassicNmt(
@@ -263,20 +330,42 @@ async function directMyMemory(
 
   const translatedParts: string[] = [];
   for (const chunk of chunks) {
-    const { data } = await httpGetJson<{
+    let data: {
       responseStatus?: number;
       responseData?: { translatedText?: string };
-    }>(
-      "https://api.mymemory.translated.net/get",
-      {
-        q: chunk,
-        langpair: `${toMyMemoryLangCode(effectiveSource)}|${toMyMemoryLangCode(targetLanguage)}`,
-      },
-      signal
-    );
+    } | null = null;
+    let lastErr: unknown;
 
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await httpGetJson<{
+          responseStatus?: number;
+          responseData?: { translatedText?: string };
+        }>(
+          "https://api.mymemory.translated.net/get",
+          {
+            q: chunk,
+            langpair: `${toMyMemoryLangCode(effectiveSource)}|${toMyMemoryLangCode(targetLanguage)}`,
+          },
+          signal,
+          "MyMemory"
+        );
+        data = res.data;
+        break;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") throw err;
+        lastErr = err;
+        if (err instanceof HttpStatusError && isRetryableStatus(err.status) && attempt < 2) {
+          await sleep(err.retryAfterMs ?? 600 * Math.pow(2, attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!data) throw lastErr instanceof Error ? lastErr : new Error("MyMemory indisponível");
     const part = data?.responseData?.translatedText;
-    if (!part) throw new Error("Resposta vazia do serviço de tradução.");
+    if (!part) throw new Error("Resposta vazia do MyMemory.");
     translatedParts.push(decodeHtmlEntities(part).trim());
   }
 
@@ -332,39 +421,87 @@ async function directClients5BatchNmt(
   for (const item of items) {
     form.append("q", item);
   }
+  const encodedBody = form.toString();
   const url = `https://clients5.google.com/translate_a/t?${query}`;
 
   let data: unknown;
-  if (Capacitor.isNativePlatform()) {
-    const res = await CapacitorHttp.post({
-      url,
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      data: form.toString(),
-      connectTimeout: 15000,
-      readTimeout: 25000,
-    });
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`);
-    data = parseJsonPayload<unknown>(res.data);
-  } else {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      body: form.toString(),
-      signal,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    data = await res.json();
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      // 1. Try fetch first (real Chrome WebView User-Agent + HTTP/2; CORS is `*`)
+      try {
+        const res = await fetchWithTimeoutLocal(
+          url,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              Accept: "application/json",
+            },
+            body: encodedBody,
+          },
+          signal,
+          22000
+        );
+        if (!res.ok) {
+          throw new HttpStatusError(
+            res.status,
+            "Google NMT",
+            parseRetryAfterMs(res.headers.get("retry-after"))
+          );
+        }
+        data = await res.json();
+        break;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") throw err;
+        if (err instanceof HttpStatusError) throw err;
+
+        // 2. Fallback to CapacitorHttp on native Android/iOS if WebView fetch was blocked
+        if (Capacitor.isNativePlatform()) {
+          const capRes = await CapacitorHttp.post({
+            url,
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              Accept: "application/json",
+            },
+            data: encodedBody,
+            connectTimeout: 15000,
+            readTimeout: 25000,
+            disableRedirects: true,
+          });
+          if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+          if (capRes.status < 200 || capRes.status >= 300) {
+            const retryHeader =
+              capRes.headers?.["Retry-After"] || capRes.headers?.["retry-after"];
+            throw new HttpStatusError(
+              capRes.status,
+              "Google NMT",
+              parseRetryAfterMs(retryHeader)
+            );
+          }
+          data = parseJsonPayload<unknown>(capRes.data);
+          break;
+        }
+        throw err;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+      lastErr = err;
+      if (attempt === 0 && (!(err instanceof HttpStatusError) || isRetryableStatus(err.status))) {
+        await sleep(err instanceof HttpStatusError && err.retryAfterMs ? err.retryAfterMs : 600);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (data === undefined) {
+    throw lastErr instanceof Error ? lastErr : new Error("Google NMT indisponível");
   }
 
   if (!Array.isArray(data) || data.length !== items.length) {
-    throw new Error("Resposta inesperada do serviço de tradução.");
+    throw new Error("Resposta inesperada do Google NMT.");
   }
 
   let detectedCode: string | undefined;
@@ -380,6 +517,23 @@ async function directClients5BatchNmt(
   });
 
   return { translations, detectedCode };
+}
+
+function formatDirectTranslationError(err: unknown): string {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return "Sem conexão com a internet neste dispositivo. Reconecte-se e tente novamente.";
+  }
+  const raw = err instanceof Error ? err.message : String(err || "");
+  if (/HTTP 429/.test(raw)) {
+    return "Limite temporário do serviço gratuito de tradução atingido (HTTP 429). Aguarde alguns segundos e toque em Retomar.";
+  }
+  if (/tempo esgotado|timeout/i.test(raw)) {
+    return "O serviço de tradução demorou demais para responder (tempo esgotado). Toque em Retomar para continuar.";
+  }
+  if (raw.trim()) {
+    return `Falha no serviço online de tradução (${raw.trim()}). Tente retomar em instantes.`;
+  }
+  return "Não foi possível obter resposta do serviço online de tradução. Tente retomar em instantes.";
 }
 
 async function directTranslateSingle(
@@ -489,9 +643,13 @@ async function translateDirectlyWithoutServer(params: {
   }
   if (current.length > 0) batches.push(current);
 
-  for (const batch of batches) {
+  for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+    const batch = batches[bIdx];
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
+    }
+    if (bIdx > 0) {
+      await sleep(160);
     }
 
     let translatedBatch: string[] | null = null;
@@ -655,9 +813,7 @@ async function sendProxyChunk(params: {
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
-    throw new Error(
-      "Não foi possível concluir a tradução automática no momento. Verifique sua conexão com a internet e tente novamente."
-    );
+    throw new Error(formatDirectTranslationError(err));
   }
 }
 
@@ -732,9 +888,7 @@ export async function translateTextsWithoutAi(params: {
       };
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
-      throw new Error(
-        "Não foi possível conectar ao serviço de tradução automática. Verifique sua conexão com a internet e tente novamente."
-      );
+      throw new Error(formatDirectTranslationError(err));
     }
   }
 
