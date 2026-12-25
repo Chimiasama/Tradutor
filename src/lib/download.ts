@@ -1,6 +1,22 @@
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Directory, Filesystem } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
+
+interface PublicDownloadsPlugin {
+  saveToDownloads(options: {
+    sourceUri: string;
+    filename: string;
+    mimeType: string;
+  }): Promise<{ saved?: boolean; uri?: string; location?: string; error?: string }>;
+}
+
+const publicDownloads = registerPlugin<PublicDownloadsPlugin>("PublicDownloads");
+
+export interface DownloadResult {
+  savedToDownloads: boolean;
+  filename: string;
+  location?: string;
+}
 
 // Multiple of 3 bytes (~512 KB binary, ~683 KB base64) so every non-final chunk
 // encodes cleanly with zero "=" padding and stays small across the Capacitor bridge.
@@ -13,6 +29,23 @@ function sanitizeDownloadFilename(name: string): string {
     .replace(/\s+/g, " ")
     .trim();
   return cleaned || "arquivo";
+}
+
+function inferMimeType(filename: string, fallbackType?: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".zip")) return "application/zip";
+  if (lower.endsWith(".docx")) {
+    return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  }
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".md")) return "text/markdown";
+  if (lower.endsWith(".csv")) return "text/csv";
+  if (lower.endsWith(".txt")) return "text/plain";
+  return fallbackType && fallbackType.trim() ? fallbackType : "application/octet-stream";
 }
 
 function readBlobChunkAsBase64(chunk: Blob): Promise<string> {
@@ -56,7 +89,7 @@ export async function downloadFile(
   blob: Blob,
   name: string,
   onSaveProgress?: (writtenBytes: number, totalBytes: number) => void
-): Promise<void> {
+): Promise<DownloadResult> {
   const filename = sanitizeDownloadFilename(name);
 
   if (Capacitor.isNativePlatform()) {
@@ -109,6 +142,29 @@ export async function downloadFile(
       savedUri = resolved.uri;
     }
 
+    const mimeType = inferMimeType(filename, blob.type);
+    try {
+      const result = await publicDownloads.saveToDownloads({
+        sourceUri: savedUri,
+        filename,
+        mimeType,
+      });
+      if (result?.saved) {
+        // Remove temp cache copy now that the file lives in public Downloads.
+        await Filesystem.deleteFile({
+          path: filePath,
+          directory: Directory.Cache,
+        }).catch(() => {});
+        return {
+          savedToDownloads: true,
+          filename,
+          location: result.location || `Downloads/${filename}`,
+        };
+      }
+    } catch {
+      // Fall back to Share sheet on older/restricted environments.
+    }
+
     try {
       await Share.share({
         title: filename,
@@ -120,7 +176,7 @@ export async function downloadFile(
         throw err;
       }
     }
-    return;
+    return { savedToDownloads: false, filename };
   }
 
   const url = URL.createObjectURL(blob);
@@ -129,4 +185,5 @@ export async function downloadFile(
   link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { savedToDownloads: true, filename, location: `Downloads/${filename}` };
 }

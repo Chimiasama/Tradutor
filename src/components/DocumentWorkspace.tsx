@@ -269,6 +269,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   } | null>(null);
   const [isExportingImage, setIsExportingImage] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportSuccess, setExportSuccess] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [reattachError, setReattachError] = useState<string | null>(null);
   const [reattaching, setReattaching] = useState(false);
@@ -861,6 +862,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   ) => {
     if (!activeProject) return;
     setExportError(null);
+    setExportSuccess(null);
     const isVisualFormat = format === "pdf" || format === "zip";
     const donePages = activeProject.pages
       .filter((page) => page.status === "done")
@@ -879,7 +881,10 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     if (format === "docx") {
       setExportStatus("Gerando documento Word (.docx)...");
       try {
-        await exportTranslatedDocx(exportProject);
+        const res = await exportTranslatedDocx(exportProject);
+        if (res.savedToDownloads) {
+          setExportSuccess(`Salvo em ${res.location || `Downloads/${res.filename}`}`);
+        }
       } catch (err) {
         setExportError(err instanceof Error ? err.message : "Erro ao gerar Word (.docx).");
       } finally {
@@ -896,7 +901,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       );
       try {
         const source = sourcesRef.current.get(activeProject.id);
-        await exportTranslatedPdf(
+        const res = await exportTranslatedPdf(
           exportProject,
           source,
           (cur, tot) => {
@@ -912,6 +917,9 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             void updateBackgroundKeepAlive(`Gerando PDF: ${exportProject.title}`, msg);
           }
         );
+        if (res.savedToDownloads) {
+          setExportSuccess(`Salvo em ${res.location || `Downloads/${res.filename}`}`);
+        }
       } catch (err) {
         setExportError(err instanceof Error ? err.message : "Erro ao gerar PDF traduzido.");
       } finally {
@@ -929,7 +937,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
       );
       try {
         const source = sourcesRef.current.get(activeProject.id);
-        await exportTranslatedImagesZip(
+        const res = await exportTranslatedImagesZip(
           exportProject,
           source,
           (cur, tot) => {
@@ -945,6 +953,9 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             void updateBackgroundKeepAlive(`Gerando ZIP: ${exportProject.title}`, msg);
           }
         );
+        if (res.savedToDownloads) {
+          setExportSuccess(`Salvo em ${res.location || `Downloads/${res.filename}`}`);
+        }
       } catch (err) {
         setExportError(err instanceof Error ? err.message : "Erro ao gerar pasta ZIP.");
       } finally {
@@ -1000,7 +1011,10 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
 
     const blob = new Blob([content], { type: mime });
     try {
-      await downloadFile(blob, `${activeProject.title}-traduzido.${format}`);
+      const res = await downloadFile(blob, `${activeProject.title}-traduzido.${format}`);
+      if (res.savedToDownloads) {
+        setExportSuccess(`Salvo em ${res.location || `Downloads/${res.filename}`}`);
+      }
     } catch {
       setExportError("Falha ao exportar a tradução.");
     }
@@ -1009,13 +1023,17 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const handleDownloadTranslatedMangaPage = async (page: TranslatedPage) => {
     if (!page.imageDataUrl) return;
     setIsExportingImage(true);
+    setExportSuccess(null);
     try {
       const pngUrl = await renderTranslatedImageOverlay(page.imageDataUrl, page.segments);
       const response = await fetch(pngUrl);
-      await downloadFile(
+      const res = await downloadFile(
         await response.blob(),
         `${activeProject?.title || "pagina"}-pag-${page.pageNumber}-traduzida.png`
       );
+      if (res.savedToDownloads) {
+        setExportSuccess(`Salvo em ${res.location || `Downloads/${res.filename}`}`);
+      }
     } catch {
       setExportError("Falha ao exportar a imagem.");
     } finally {
@@ -1813,6 +1831,13 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                     .JSON
                   </button>
                 </div>
+              </div>
+            )}
+
+            {exportSuccess && !exportStatus && (
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <span className="break-all">{exportSuccess}</span>
               </div>
             )}
 

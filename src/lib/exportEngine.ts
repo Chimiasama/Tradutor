@@ -1,5 +1,5 @@
 import { Capacitor } from "@capacitor/core";
-import { downloadFile } from "./download";
+import { downloadFile, type DownloadResult } from "./download";
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { jsPDF } from "jspdf";
 import JSZip from "jszip";
@@ -204,7 +204,9 @@ function renderTextPageToDataUrls(
   return sheets;
 }
 
-export async function exportTranslatedDocx(project: TranslationProject): Promise<void> {
+export async function exportTranslatedDocx(
+  project: TranslationProject
+): Promise<DownloadResult> {
   const donePages = project.pages.filter((p) => p.status === "done" && !p.illustrationOnly);
   if (donePages.length === 0) {
     throw new Error("Nenhuma página traduzida disponível para exportar.");
@@ -262,7 +264,7 @@ export async function exportTranslatedDocx(project: TranslationProject): Promise
   });
 
   const blob = await Packer.toBlob(doc);
-  await downloadFile(blob, `${sanitizeFilename(project.title)}-traduzido.docx`);
+  return downloadFile(blob, `${sanitizeFilename(project.title)}-traduzido.docx`);
 }
 
 function appendSearchablePage(pdf: jsPDF, page: TranslatedPage): void {
@@ -333,7 +335,7 @@ export async function exportTranslatedPdf(
   source?: LoadedDocumentSource,
   onProgress?: (current: number, total: number) => void,
   onStatusMessage?: (message: string) => void
-): Promise<void> {
+): Promise<DownloadResult> {
   const donePages = project.pages.filter((p) => p.status === "done");
   if (donePages.length === 0) {
     throw new Error("Nenhuma página traduzida disponível para exportar.");
@@ -479,13 +481,13 @@ export async function exportTranslatedPdf(
   const blob = pdf.output("blob");
   pdf = null;
 
-  await downloadFile(
+  return downloadFile(
     blob,
     `${sanitizeFilename(project.title)}-traduzido.pdf`,
     (written, total) => {
       if (total > 0) {
         const pct = Math.min(100, Math.round((written / total) * 100));
-        onStatusMessage?.(`Salvando PDF no dispositivo (${pct}%)...`);
+        onStatusMessage?.(`Salvando PDF em Downloads (${pct}%)...`);
       }
     }
   );
@@ -496,7 +498,7 @@ export async function exportTranslatedImagesZip(
   source?: LoadedDocumentSource,
   onProgress?: (current: number, total: number) => void,
   onStatusMessage?: (message: string) => void
-): Promise<void> {
+): Promise<DownloadResult> {
   const donePages = project.pages.filter((p) => p.status === "done");
   if (donePages.length === 0) {
     throw new Error("Nenhuma página traduzida disponível para montar a pasta.");
@@ -570,10 +572,10 @@ export async function exportTranslatedImagesZip(
   onStatusMessage?.("Compactando pasta ZIP...");
   await new Promise((resolve) => setTimeout(resolve, 16));
   const zipBlob = await zip.generateAsync({ type: "blob", compression: "STORE" });
-  await downloadFile(zipBlob, `${folderName}.zip`, (written, total) => {
+  return downloadFile(zipBlob, `${folderName}.zip`, (written, total) => {
     if (total > 0) {
       const pct = Math.min(100, Math.round((written / total) * 100));
-      onStatusMessage?.(`Salvando ZIP no dispositivo (${pct}%)...`);
+      onStatusMessage?.(`Salvando ZIP em Downloads (${pct}%)...`);
     }
   });
 }

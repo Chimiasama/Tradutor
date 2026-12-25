@@ -61,6 +61,8 @@ jobs:
           python3 .github/android-icon.py
           python3 .github/android-heap.py
           python3 .github/android-background.py
+          python3 .github/android-downloads.py
+          test -f android/app/src/main/java/com/chimiasama/tradutor/PublicDownloadsPlugin.java
           cd android
           echo "distributionSha256Sum=ed1a8d686605fd7c23bdf62c7fc7add1c5b23b2bbc3721e661934ef4a4911d7c" >> gradle/wrapper/gradle-wrapper.properties
           ./gradlew --no-daemon --init-script ../.github/gradle/maven-central.init.gradle assembleDebug
