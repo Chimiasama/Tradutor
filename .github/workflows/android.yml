@@ -46,6 +46,7 @@ jobs:
           name: diagnostico-playwright
           path: test-results/
           if-no-files-found: ignore
+          retention-days: 3
 
       - name: Instalar SDK do Android
         uses: android-actions/setup-android@v3
@@ -91,3 +92,4 @@ jobs:
           name: poliglota-studio-android
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 3

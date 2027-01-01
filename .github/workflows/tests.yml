@@ -1,0 +1,102 @@
+name: Testes e validação
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Qualidade e testes E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Configurar Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Instalar dependências
+        id: dependencies
+        run: |
+          set -o pipefail
+          bun install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/dependencies.log"
+
+      - name: Verificar tipos e dependências
+        id: lint
+        run: |
+          set -o pipefail
+          bun run lint 2>&1 | tee "$RUNNER_TEMP/lint.log"
+
+      - name: Auditar dependências de produção
+        id: audit
+        run: |
+          set -o pipefail
+          bun audit --prod --audit-level high 2>&1 | tee "$RUNNER_TEMP/audit.log"
+
+      - name: Compilar aplicação web
+        id: build
+        run: |
+          set -o pipefail
+          bun run build 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Instalar Chromium para Playwright
+        id: playwright_install
+        run: |
+          set -o pipefail
+          bunx --no-install playwright install --with-deps chromium 2>&1 | tee "$RUNNER_TEMP/playwright-install.log"
+
+      - name: Executar testes E2E
+        id: tests
+        run: |
+          set -o pipefail
+          bun run test:e2e 2>&1 | tee "$RUNNER_TEMP/e2e-tests.log"
+
+      - name: Enviar relatórios Playwright
+        id: test_artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tradutor-playwright-${{ github.run_id }}
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Resumir resultados
+        if: always()
+        env:
+          DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          PLAYWRIGHT_OUTCOME: ${{ steps.playwright_install.outcome }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          ARTIFACTS_OUTCOME: ${{ steps.test_artifacts.outcome }}
+        run: |
+          python3 .github/scripts/summarize-workflow-failures.py "Testes do Tradutor" \
+            --task "Instalar dependências" "$DEPENDENCIES_OUTCOME" "$RUNNER_TEMP/dependencies.log" \
+            --task "Verificar tipos" "$LINT_OUTCOME" "$RUNNER_TEMP/lint.log" \
+            --task "Auditoria de dependências" "$AUDIT_OUTCOME" "$RUNNER_TEMP/audit.log" \
+            --task "Build web" "$BUILD_OUTCOME" "$RUNNER_TEMP/build.log" \
+            --task "Instalar Playwright Chromium" "$PLAYWRIGHT_OUTCOME" "$RUNNER_TEMP/playwright-install.log" \
+            --task "Testes E2E" "$TESTS_OUTCOME" "$RUNNER_TEMP/e2e-tests.log" \
+            --task "Guardar relatórios" "$ARTIFACTS_OUTCOME" "" \
+            >> "$GITHUB_STEP_SUMMARY"
