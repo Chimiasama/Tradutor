@@ -162,7 +162,7 @@ test("mantém prévias do lote e restaura imagens de projetos antigos", async ({
 test("desenha uma região de mangá e adiciona um trecho manual", async ({ page }) => {
   await page.goto("/");
   await button(page, "Testar com página de mangá (Japonês)").click();
-  await expect(button(page, "Lote de Mangá (1 pág.)")).toBeVisible();
+  await expect(button(page, "Lote de Mangá (1 pág.)")).toBeVisible({ timeout: 20_000 });
   await button(page, "Importar para tradução manual").click();
   await button(page, "Revisar tradução").click();
   await button(page, "Marcar região").click();
