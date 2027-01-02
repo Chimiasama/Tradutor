@@ -302,3 +302,157 @@ test("acumula capturas da câmera em um único mangá na ordem das fotos", async
     await loaded.destroy();
   }
 });
+
+test("preserva vão entre colunas, cobre texto em balão opaco e aplica qualidade alta/limpeza ampla", async ({ page }) => {
+  await page.goto("/");
+
+  // Create a synthetic 400x400 test page: left column black stroke, right column stacked manga bubbles (black & blue).
+  const imageDataUrl = await page.evaluate(() => {
+    const srcCanvas = document.createElement("canvas");
+    srcCanvas.width = 400;
+    srcCanvas.height = 400;
+    const sctx = srcCanvas.getContext("2d")!;
+    sctx.fillStyle = "#FFFFFF";
+    sctx.fillRect(0, 0, 400, 400);
+    sctx.fillStyle = "#000000";
+    sctx.fillRect(30, 60, 120, 20);
+    sctx.fillRect(210, 60, 120, 20);
+    sctx.fillStyle = "#0080ff";
+    sctx.fillRect(210, 160, 120, 20);
+    return srcCanvas.toDataURL("image/png");
+  });
+
+  const now = Date.now();
+  const backupPayload = {
+    format: "poliglota-studio",
+    version: 1,
+    projects: [
+      {
+        id: "proj-layout-check",
+        title: "Layout RPG",
+        fileName: "pagina.png",
+        fileSizeBytes: 1024,
+        kind: "manga_image",
+        totalPages: 1,
+        processedPages: 1,
+        sourceLanguage: "en",
+        confirmedSourceLanguage: "en",
+        targetLanguage: "pt",
+        cadence: "balanced",
+        startPage: 1,
+        endPage: 1,
+        status: "completed",
+        createdAt: now,
+        updatedAt: now,
+        pages: [
+          {
+            pageNumber: 1,
+            sourceFileName: "pagina.png",
+            status: "done",
+            extractionMode: "ocr_vision",
+            imageDataUrl,
+            segments: [
+              {
+                id: "col-left",
+                pageNumber: 1,
+                paragraphIndex: 1,
+                lineRange: "1-2",
+                regionType: "document_text",
+                box2d: [100, 50, 300, 400], // y:40..120, x:20..160
+                originalText: "Short RPG rule.",
+                translatedText: "Esta é uma tradução bem mais longa em português para testar se o texto vaza para o vão entre colunas de um manual de RPG.",
+                reviewStatus: "approved",
+                keyTerms: [],
+              },
+              {
+                id: "bubble-top",
+                pageNumber: 1,
+                paragraphIndex: 2,
+                lineRange: "1",
+                regionType: "dialogue_bubble",
+                box2d: [100, 500, 300, 900], // y:40..120, x:200..360
+                originalText: "Wait!",
+                translatedText: "Espere! Uma frase propositalmente enorme que não pode invadir o balão logo abaixo em hipótese alguma.",
+                reviewStatus: "approved",
+                keyTerms: [],
+              },
+              {
+                id: "bubble-bot",
+                pageNumber: 1,
+                paragraphIndex: 3,
+                lineRange: "1",
+                regionType: "dialogue_bubble",
+                box2d: [350, 500, 550, 900], // y:140..220, x:200..360
+                originalText: "What?",
+                translatedText: "O quê?",
+                reviewStatus: "approved",
+                keyTerms: [],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    wordBank: [],
+    reviewFlags: [],
+  };
+
+  await page.getByText("Backup", { exact: true }).click();
+  await page.getByLabel("Restaurar cópia").setInputFiles({
+    name: "layout-backup.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(backupPayload)),
+  });
+  await expect(page.getByText("3 de 3 trechos aprovados.")).toBeVisible();
+
+  // Select High quality & Wide erase margin and verify persistence across reload.
+  await page.getByLabel("Qualidade da exportação visual").selectOption("high");
+  await page.getByLabel("Margem de limpeza do texto original").selectOption("wide");
+  await page.reload();
+  await expect(page.getByLabel("Qualidade da exportação visual")).toHaveValue("high");
+  await expect(page.getByLabel("Margem de limpeza do texto original")).toHaveValue("wide");
+
+  // Export single page PNG and verify pixels: clean gutter between columns & opaque fill over original blue marker.
+  const pngDownload = page.waitForEvent("download");
+  await button(page, "Baixar página (.png)").click();
+  const pngBytes = await readFile(await (await pngDownload).path());
+  const pngDataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
+
+  const pixelChecks = await page.evaluate(async (url) => {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = reject;
+      el.src = url;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext("2d")!;
+    ctx.drawImage(img, 0, 0);
+
+    const gutter = ctx.getImageData(170, 30, 22, 100).data;
+    let gutterDark = 0;
+    for (let i = 0; i < gutter.length; i += 4) {
+      if (gutter[i] < 200 || gutter[i + 1] < 200 || gutter[i + 2] < 200) gutterDark += 1;
+    }
+
+    const bot = ctx.getImageData(210, 160, 120, 20).data;
+    let botBlue = 0;
+    for (let i = 0; i < bot.length; i += 4) {
+      if (bot[i + 2] > 200 && bot[i] < 80) botBlue += 1;
+    }
+
+    return { gutterDark, botBlue };
+  }, pngDataUrl);
+
+  expect(pixelChecks.gutterDark).toBe(0);
+  expect(pixelChecks.botBlue).toBe(0);
+
+  // Also verify PDF export completes cleanly with High quality + Wide erase margin.
+  const pdfDownload = page.waitForEvent("download");
+  await button(page, "Baixar PDF traduzido").click();
+  expect((await (await pdfDownload).path())).toBeTruthy();
+});
+
+

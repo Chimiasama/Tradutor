@@ -275,6 +275,36 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
   const [reattachError, setReattachError] = useState<string | null>(null);
   const [reattaching, setReattaching] = useState(false);
   const [exportPartial, setExportPartial] = useState(false);
+  const [exportQuality, setExportQuality] = useState<"standard" | "high">(() => {
+    try {
+      return localStorage.getItem("poliglota:exportQuality") === "high" ? "high" : "standard";
+    } catch {
+      return "standard";
+    }
+  });
+  const [eraseMargin, setEraseMargin] = useState<"standard" | "wide">(() => {
+    try {
+      return localStorage.getItem("poliglota:eraseMargin") === "wide" ? "wide" : "standard";
+    } catch {
+      return "standard";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("poliglota:exportQuality", exportQuality);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [exportQuality]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("poliglota:eraseMargin", eraseMargin);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [eraseMargin]);
 
   // Cleanup active document sources and OCR workers on unmount
   useEffect(() => {
@@ -917,7 +947,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           (msg) => {
             setExportStatus(msg);
             void updateBackgroundKeepAlive(`Gerando PDF: ${exportProject.title}`, msg);
-          }
+          },
+          { qualityMode: exportQuality, eraseMargin }
         );
         if (res.savedToDownloads) {
           setExportSuccess(`Salvo em ${res.location || `Downloads/${res.filename}`}`);
@@ -953,7 +984,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
           (msg) => {
             setExportStatus(msg);
             void updateBackgroundKeepAlive(`Gerando ZIP: ${exportProject.title}`, msg);
-          }
+          },
+          { qualityMode: exportQuality, eraseMargin }
         );
         if (res.savedToDownloads) {
           setExportSuccess(`Salvo em ${res.location || `Downloads/${res.filename}`}`);
@@ -1802,6 +1834,26 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                     />
                     Incluir traduções ainda não aprovadas
                   </label>
+                  <select
+                    value={exportQuality}
+                    onChange={(e) => setExportQuality(e.target.value as "standard" | "high")}
+                    aria-label="Qualidade da exportação visual"
+                    title="Qualidade das imagens no PDF e ZIP"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-indigo-600 focus:outline-none"
+                  >
+                    <option value="standard">Qualidade: Padrão</option>
+                    <option value="high">Qualidade: Alta nitidez</option>
+                  </select>
+                  <select
+                    value={eraseMargin}
+                    onChange={(e) => setEraseMargin(e.target.value as "standard" | "wide")}
+                    aria-label="Margem de limpeza do texto original"
+                    title="Use Ampla para scans com sombra, halo ou moldura nas letras"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-indigo-600 focus:outline-none"
+                  >
+                    <option value="standard">Limpeza: Padrão</option>
+                    <option value="wide">Limpeza: Ampla</option>
+                  </select>
                   <button
                     type="button"
                     disabled={visualExportDisabled}

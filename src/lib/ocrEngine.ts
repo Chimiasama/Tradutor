@@ -143,11 +143,16 @@ export async function runLocalOcrOnImage(
   // Sort reading order: RTL/LTR bands for manga, column-aware top-to-bottom for documents
   const isRtlManga = options.isManga && options.readingDirection !== "ltr_comic";
   if (options.isManga) {
+    const heights = rawBlocks.map((b) => b.box2d[2] - b.box2d[0]).sort((a, b) => a - b);
+    const medianH = heights.length > 0 ? heights[Math.floor(heights.length / 2)] : 80;
+    const bandTol = Math.max(55, Math.min(140, Math.round(medianH * 0.7)));
     rawBlocks.sort((a, b) => {
-      const [ay0, ax0] = a.box2d;
-      const [by0, bx0] = b.box2d;
-      if (Math.abs(ay0 - by0) < 80) {
-        return isRtlManga ? bx0 - ax0 : ax0 - bx0;
+      const [ay0, ax0, ay1, ax1] = a.box2d;
+      const [by0, bx0, by1, bx1] = b.box2d;
+      const aMidY = (ay0 + ay1) / 2;
+      const bMidY = (by0 + by1) / 2;
+      if (Math.abs(aMidY - bMidY) < bandTol) {
+        return isRtlManga ? (bx0 + bx1) - (ax0 + ax1) : (ax0 + ax1) - (bx0 + bx1);
       }
       return ay0 - by0;
     });

@@ -282,11 +282,17 @@ function embedInvisibleOcrLayer(
   }
 }
 
+export interface VisualExportOptions {
+  qualityMode?: "standard" | "high";
+  eraseMargin?: "standard" | "wide";
+}
+
 export async function exportTranslatedPdf(
   project: TranslationProject,
   source?: LoadedDocumentSource,
   onProgress?: (current: number, total: number) => void,
-  onStatusMessage?: (message: string) => void
+  onStatusMessage?: (message: string) => void,
+  options?: VisualExportOptions
 ): Promise<DownloadResult> {
   const donePages = project.pages.filter((p) => p.status === "done");
   if (donePages.length === 0) {
@@ -294,10 +300,11 @@ export async function exportTranslatedPdf(
   }
 
   const isNative = Capacitor.isNativePlatform();
-  const useCompactQuality = isNative || donePages.length > 25;
-  const maxDim = useCompactQuality ? 1350 : 1800;
-  const rawQuality = useCompactQuality ? 0.8 : 0.9;
-  const outQuality = useCompactQuality ? 0.8 : 0.91;
+  const isHighQuality = options?.qualityMode === "high";
+  const useCompactQuality = !isHighQuality && (isNative || donePages.length > 25);
+  const maxDim = isHighQuality ? 2600 : useCompactQuality ? 1350 : 1800;
+  const rawQuality = isHighQuality ? 0.94 : useCompactQuality ? 0.8 : 0.9;
+  const outQuality = isHighQuality ? 0.93 : useCompactQuality ? 0.8 : 0.91;
   const yieldDelayMs = isNative ? 8 : 0;
 
   let pdf: jsPDF | null = null;
@@ -449,7 +456,8 @@ export async function exportTranslatedImagesZip(
   project: TranslationProject,
   source?: LoadedDocumentSource,
   onProgress?: (current: number, total: number) => void,
-  onStatusMessage?: (message: string) => void
+  onStatusMessage?: (message: string) => void,
+  options?: VisualExportOptions
 ): Promise<DownloadResult> {
   const donePages = project.pages.filter((p) => p.status === "done");
   if (donePages.length === 0) {
@@ -457,9 +465,10 @@ export async function exportTranslatedImagesZip(
   }
 
   const isNative = Capacitor.isNativePlatform();
-  const useJpegForLarge = isNative || donePages.length > 25;
-  const maxDim = useJpegForLarge ? 1400 : 1800;
-  const quality = useJpegForLarge ? 0.82 : 0.9;
+  const isHighQuality = options?.qualityMode === "high";
+  const useJpegForLarge = !isHighQuality && (isNative || donePages.length > 25);
+  const maxDim = isHighQuality ? 2600 : useJpegForLarge ? 1400 : 1800;
+  const quality = isHighQuality ? 0.94 : useJpegForLarge ? 0.82 : 0.9;
   const yieldDelayMs = isNative ? 8 : 0;
 
   const zip = new JSZip();
@@ -503,7 +512,9 @@ export async function exportTranslatedImagesZip(
     if (rawUrl) {
       const mime = useJpegForLarge ? "image/jpeg" : "image/png";
       const ext = useJpegForLarge ? "jpg" : "png";
-      const composited = await renderTranslatedImageOverlay(rawUrl, page.segments, mime, quality);
+      const composited = await renderTranslatedImageOverlay(rawUrl, page.segments, mime, quality, {
+        eraseMargin: options?.eraseMargin,
+      });
       folder.file(`pagina-${pageIndexLabel}-traduzida.${ext}`, dataUrlToUint8Array(composited));
     } else {
       const sheets = renderTextPageToDataUrls(project.title, page);
