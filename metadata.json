@@ -1,4 +1,4 @@
 {
   "name": "Poliglota Studio",
-  "description": "Estúdio de tradução manual e revisão de documentos e mangás, com banco de palavras e localização por página, parágrafo e linha."
+  "description": "Estúdio de tradução híbrida (automática sem IA com OCR local e revisão manual) para documentos e mangás, com banco de palavras e localização por página, parágrafo e linha."
 }

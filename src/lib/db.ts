@@ -10,8 +10,12 @@ const PROJECTS = "projects";
 const WORD_BANK = "wordBank";
 const FLAGS = "reviewFlags";
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -26,9 +30,24 @@ function openDatabase(): Promise<IDBDatabase> {
         store.createIndex("by_project", "projectId", { unique: false });
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      dbPromise = null;
+      reject(request.error);
+    };
   });
+
+  return dbPromise;
 }
 
 async function transact<T>(
@@ -37,21 +56,17 @@ async function transact<T>(
   execute: (tx: IDBTransaction) => T
 ): Promise<T> {
   const db = await openDatabase();
-  try {
-    return await new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(stores, mode);
-      tx.onabort = () => reject(tx.error ?? new Error("A gravação foi interrompida."));
-      try {
-        const result = execute(tx);
-        tx.oncomplete = () => resolve(result);
-      } catch (error) {
-        tx.abort();
-        reject(error);
-      }
-    });
-  } finally {
-    db.close();
-  }
+  return new Promise<T>((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    tx.onabort = () => reject(tx.error ?? new Error("A gravação foi interrompida."));
+    try {
+      const result = execute(tx);
+      tx.oncomplete = () => resolve(result);
+    } catch (error) {
+      tx.abort();
+      reject(error);
+    }
+  });
 }
 
 async function readAll<T>(store: string): Promise<T[]> {

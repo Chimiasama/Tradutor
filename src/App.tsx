@@ -60,7 +60,9 @@ export default function App() {
   const [reviewFlags, setReviewFlags] = useState<UncertaintyFlag[]>([]);
   const [loadingLibrary, setLoadingLibrary] = useState(true);
   const [storageMessage, setStorageMessage] = useState<{ error: boolean; text: string }>();
-  const pendingWrite = useRef(false);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const activeWritesRef = useRef(0);
+  const backupMenuRef = useRef<HTMLDetailsElement | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [inspectingTerm, setInspectingTerm] = useState<InspectingTermState | null>(null);
@@ -69,6 +71,17 @@ export default function App() {
     pageNumber: number;
     paragraphIndex: number;
   } | null>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      const menu = backupMenuRef.current;
+      if (menu && menu.open && !menu.contains(event.target as Node)) {
+        menu.open = false;
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -105,29 +118,39 @@ export default function App() {
     };
   }, []);
 
-  const writeLibrary = useCallback(async (write: () => Promise<void>): Promise<boolean> => {
-    if (pendingWrite.current) return false;
-
-    pendingWrite.current = true;
+  const writeLibrary = useCallback((write: () => Promise<void>): Promise<boolean> => {
+    activeWritesRef.current += 1;
     setSaving(true);
     setStorageMessage(undefined);
-    try {
-      await write();
-      setStorageMessage({ error: false, text: "Dados salvos neste dispositivo." });
-      return true;
-    } catch (error) {
-      const duplicate = error instanceof DOMException && error.name === "ConstraintError";
-      setStorageMessage({
-        error: true,
-        text: duplicate
-          ? "A cópia contém registros que já existem. Nenhum dado foi substituído."
-          : "Falha ao gravar neste dispositivo. Verifique o espaço disponível e tente novamente.",
-      });
-      return false;
-    } finally {
-      pendingWrite.current = false;
-      setSaving(false);
-    }
+
+    const run = async (): Promise<boolean> => {
+      try {
+        await write();
+        setStorageMessage({ error: false, text: "Dados salvos neste dispositivo." });
+        return true;
+      } catch (error) {
+        const duplicate = error instanceof DOMException && error.name === "ConstraintError";
+        setStorageMessage({
+          error: true,
+          text: duplicate
+            ? "A cópia contém registros que já existem. Nenhum dado foi substituído."
+            : "Falha ao gravar neste dispositivo. Verifique o espaço disponível e tente novamente.",
+        });
+        return false;
+      } finally {
+        activeWritesRef.current -= 1;
+        if (activeWritesRef.current === 0) {
+          setSaving(false);
+        }
+      }
+    };
+
+    const resultPromise = writeQueueRef.current.then(run, run);
+    writeQueueRef.current = resultPromise.then(
+      () => undefined,
+      () => undefined
+    );
+    return resultPromise;
   }, []);
 
   const handleSaveProject = useCallback(
@@ -150,9 +173,21 @@ export default function App() {
     if (!window.confirm("Excluir este projeto e suas marcações de revisão?")) return;
     await writeLibrary(async () => {
       await deleteProjectById(id);
-      setProjects((prev) => prev.filter((p) => p.id !== id));
+      try {
+        const prefix = `poliglota:rascunho:${id}:`;
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith(prefix)) localStorage.removeItem(key);
+        }
+      } catch {
+        // Ignore storage cleanup errors
+      }
+      setProjects((prev) => {
+        const next = prev.filter((p) => p.id !== id);
+        setActiveProjectId((curr) => (curr === id ? next[0]?.id ?? null : curr));
+        return next;
+      });
       setReviewFlags((prev) => prev.filter((flag) => flag.projectId !== id));
-      if (activeProjectId === id) setActiveProjectId(projects.find((p) => p.id !== id)?.id ?? null);
     });
   };
 
@@ -387,7 +422,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleDeleteProject(proj.id)}
-                      className="rounded p-1 text-slate-400 opacity-0 group-hover:opacity-100 hover:bg-red-50 hover:text-red-600 focus:opacity-100"
+                      className="rounded p-1 text-slate-400 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 hover:bg-red-50 hover:text-red-600 focus:opacity-100"
                       aria-label={`Excluir ${proj.title}`}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -426,13 +461,16 @@ export default function App() {
             </div>
           </div>
 
-          <details className="relative shrink-0 text-sm">
+          <details ref={backupMenuRef} className="relative shrink-0 text-sm">
             <summary className="cursor-pointer rounded-md border border-slate-200 px-3 py-2">Backup</summary>
             <div className="absolute right-0 z-20 mt-2 grid w-52 gap-1 rounded-lg border border-slate-200 bg-white p-2 shadow-lg">
               <button
                 type="button"
                 disabled={loadingLibrary || saving}
-                onClick={handleBackup}
+                onClick={() => {
+                  if (backupMenuRef.current) backupMenuRef.current.open = false;
+                  void handleBackup();
+                }}
                 className="rounded-md px-3 py-2 text-left hover:bg-slate-100"
               >
                 Baixar cópia
@@ -447,6 +485,7 @@ export default function App() {
                   disabled={loadingLibrary || saving}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
+                    if (backupMenuRef.current) backupMenuRef.current.open = false;
                     if (file) void handleRestore(file);
                     e.target.value = "";
                   }}

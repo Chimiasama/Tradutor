@@ -1,5 +1,6 @@
 import { createWorker, type Worker } from "tesseract.js";
 import type { LanguageCode, MangaReadingDirection } from "../types/translation";
+import { measureImageDimensions } from "./canvasExport";
 import type { ParagraphChunk } from "./documentEngine";
 
 const TESSERACT_LANG_MAP: Record<Exclude<LanguageCode, "auto">, string> = {
@@ -54,19 +55,6 @@ export async function terminateOcrWorkers(): Promise<void> {
   );
 }
 
-async function measureImageDimensions(imageSrc: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () =>
-      resolve({
-        width: img.naturalWidth || img.width || 1000,
-        height: img.naturalHeight || img.height || 1000,
-      });
-    img.onerror = () => reject(new Error("Falha ao carregar imagem para OCR local."));
-    img.src = imageSrc;
-  });
-}
-
 function clampBox(val: number): number {
   return Math.max(0, Math.min(1000, Math.round(val)));
 }
@@ -95,7 +83,7 @@ export async function runLocalOcrOnImage(
   const langs = resolveTesseractLangs(options.sourceLanguage, options.isManga);
   const [worker, dims] = await Promise.all([
     getOrCreateWorker(langs),
-    measureImageDimensions(imageDataUrl),
+    measureImageDimensions(imageDataUrl, "Falha ao carregar imagem para OCR local."),
   ]);
 
   const result = await worker.recognize(imageDataUrl, {}, { blocks: true });
@@ -122,10 +110,10 @@ export async function runLocalOcrOnImage(
       const bbox = para.bbox;
       if (!bbox || bbox.x1 <= bbox.x0 || bbox.y1 <= bbox.y0) continue;
 
-      const ymin = clampBox((bbox.y0 / dims.height) * 1000);
-      const xmin = clampBox((bbox.x0 / dims.width) * 1000);
-      const ymax = clampBox((bbox.y1 / dims.height) * 1000);
-      const xmax = clampBox((bbox.x1 / dims.width) * 1000);
+      const ymin = clampBox((bbox.y0 / dims.h) * 1000);
+      const xmin = clampBox((bbox.x0 / dims.w) * 1000);
+      const ymax = clampBox((bbox.y1 / dims.h) * 1000);
+      const xmax = clampBox((bbox.x1 / dims.w) * 1000);
 
       if (ymax - ymin < 4 || xmax - xmin < 4) continue;
 

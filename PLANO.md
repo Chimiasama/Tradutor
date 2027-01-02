@@ -1,6 +1,6 @@
 # Plano de implantação do Poliglota Studio
 
-O app funciona como editor de tradução manual. O APK incorpora a interface e guarda a biblioteca no dispositivo. O trabalho e a Action usam a branch `main`.
+O app funciona como estúdio de tradução **híbrido**: suporta importação para tradução manual **ou** OCR local (Tesseract.js) + tradução automática clássica sem IA (NMT/SMT, ou LibreTranslate opcional no servidor), mantendo revisão humana, banco de palavras e exportação preservando layout. O APK incorpora a interface e guarda a biblioteca no dispositivo. O trabalho e a Action usam a branch `main`.
 
 | Etapa | Mudanças | Critério de aceite |
 | --- | --- | --- |
@@ -32,4 +32,4 @@ bun run test:e2e
 
 Abra **Documentos e Mangás → Lote de Mangá → Fotografar página** e faça uma foto de cada página. Confira a ordem do lote e importe. Na revisão, use **Marcar região** para indicar o primeiro balão e **Adicionar região** para os demais. Digite e aprove a tradução de cada trecho. Exporte **.TXT** para ler a tradução em sequência ou **Baixar PDF traduzido** para reunir as páginas com as traduções nas regiões marcadas.
 
-O APK chama a câmera do Android somente no botão de captura. Android pode abrir a câmera diretamente, pois o aplicativo de câmera é quem tem acesso ao sensor. A captura funciona sem OCR e sem tradução automática.
+O APK chama a câmera do Android somente no botão de captura. Android pode abrir a câmera diretamente, pois o aplicativo de câmera é quem tem acesso ao sensor. Após a captura, é possível importar para tradução manual (marcando regiões) ou usar OCR local e tradução automática sem IA.

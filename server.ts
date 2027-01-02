@@ -144,7 +144,7 @@ function restoreGlossaryPlaceholders(
       // Token was altered by MT engine; signal caller to use raw translation
       return null;
     }
-    restored = restored.replace(regex, targetTerm);
+    restored = restored.replace(regex, () => targetTerm);
   }
   return restored;
 }
@@ -191,7 +191,7 @@ function getCachedTranslation(source: string, target: string, text: string): str
 }
 
 function setCachedTranslation(source: string, target: string, text: string, translated: string): void {
-  if (!text || text.length > 1500) return;
+  if (!text || text.length > 1500 || /ZXGLOS\d+XZ/i.test(text)) return;
   const key = getCacheKey(source, target, text);
   if (translationCache.size >= MAX_CACHE_SIZE) {
     const oldestKey = translationCache.keys().next().value;

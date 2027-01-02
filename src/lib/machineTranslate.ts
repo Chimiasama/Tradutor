@@ -1,4 +1,5 @@
 import { Capacitor, CapacitorHttp } from "@capacitor/core";
+import { matchingTerms } from "./reviewEngine";
 import type {
   DetectedLanguageInfo,
   KeyTermSuggestion,
@@ -139,7 +140,7 @@ function restoreGlossaryPlaceholders(
     if (!regex.test(restored)) {
       return null;
     }
-    restored = restored.replace(regex, targetTerm);
+    restored = restored.replace(regex, () => targetTerm);
   }
   return restored;
 }
@@ -392,7 +393,7 @@ function getDirectCache(source: string, target: string, text: string): string | 
 }
 
 function setDirectCache(source: string, target: string, text: string, value: string): void {
-  if (!text || text.length > 1500) return;
+  if (!text || text.length > 1500 || /ZXGLOS\d+XZ/i.test(text)) return;
   const key = `${source}|${target}|${text}`;
   if (directCache.size >= MAX_DIRECT_CACHE) {
     const oldest = directCache.keys().next().value;
@@ -936,28 +937,34 @@ export async function translateTextsWithoutAi(params: {
 export function matchWordBankTermsInSegment(
   originalText: string,
   targetLanguage: string,
-  wordBank: WordBankEntry[]
+  wordBank: WordBankEntry[],
+  sourceLanguage?: string
 ): KeyTermSuggestion[] {
   if (!originalText.trim() || wordBank.length === 0) return [];
-  const lowerOriginal = originalText.toLowerCase();
-  const matched: KeyTermSuggestion[] = [];
-  const seen = new Set<string>();
+  const effectiveSource = sourceLanguage && sourceLanguage !== "auto" ? sourceLanguage : undefined;
+  const candidateEntries = effectiveSource
+    ? matchingTerms(originalText, effectiveSource, targetLanguage, wordBank)
+    : Array.from(
+        new Set(
+          wordBank
+            .filter((entry) => entry.targetLanguage === targetLanguage)
+            .map((entry) => entry.sourceLanguage)
+        )
+      ).flatMap((lang) => matchingTerms(originalText, lang, targetLanguage, wordBank));
 
-  for (const entry of wordBank) {
-    if (entry.targetLanguage !== targetLanguage) continue;
-    const needle = entry.sourceTerm.trim().toLowerCase();
-    if (!needle || seen.has(needle)) continue;
-    if (lowerOriginal.includes(needle)) {
-      seen.add(needle);
-      matched.push({
-        sourceTerm: entry.sourceTerm,
-        translatedTerm: entry.targetTerm,
-        uncertain: false,
-        note: entry.note,
-      });
-    }
+  const seen = new Set<string>();
+  const matched: KeyTermSuggestion[] = [];
+  for (const entry of candidateEntries) {
+    const key = `${entry.sourceLanguage}|${entry.sourceTerm.trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    matched.push({
+      sourceTerm: entry.sourceTerm,
+      translatedTerm: entry.targetTerm,
+      uncertain: false,
+      note: entry.note,
+    });
     if (matched.length >= 8) break;
   }
-
   return matched;
 }

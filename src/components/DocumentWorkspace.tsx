@@ -122,7 +122,8 @@ function buildSegmentsFromChunks(
   chunks: ParagraphChunk[],
   translations: string[],
   targetLanguage: string,
-  wordBank: WordBankEntry[]
+  wordBank: WordBankEntry[],
+  sourceLanguage?: string
 ): TranslatedSegment[] {
   return chunks.map((chunk, idx) => {
     const segment: TranslatedSegment = {
@@ -136,7 +137,7 @@ function buildSegmentsFromChunks(
       originalText: chunk.text,
       translatedText: translations[idx] ?? "",
       reviewStatus: "unreviewed",
-      keyTerms: matchWordBankTermsInSegment(chunk.text, targetLanguage, wordBank),
+      keyTerms: matchWordBankTermsInSegment(chunk.text, targetLanguage, wordBank, sourceLanguage),
     };
     return {
       ...segment,
@@ -501,7 +502,8 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             chunks,
             mtResponse.translations,
             working.targetLanguage,
-            wordBankRef.current
+            wordBankRef.current,
+            mtResponse.detectedLanguage.code || effectiveSourceLang
           );
 
           updatedPage = {
@@ -1117,9 +1119,15 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
     });
   };
 
+  const draftKey = (segmentId: string) => `poliglota:rascunho:${activeProject?.id}:${segmentId}`;
+
   const handleOpenInlineEdit = (segment: TranslatedSegment) => {
     setEditingSegmentId(segment.id);
-    setEditingSegmentText(getDisplayTranslation(segment));
+    try {
+      setEditingSegmentText(localStorage.getItem(draftKey(segment.id)) ?? getDisplayTranslation(segment));
+    } catch {
+      setEditingSegmentText(getDisplayTranslation(segment));
+    }
   };
 
   const handleSaveInlineEdit = async (
@@ -1140,9 +1148,39 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
         editedTranslation: value,
       });
       if (await onSaveProject(updated)) {
+        try {
+          const savedDraft = localStorage.getItem(draftKey(segment.id));
+          if (savedDraft !== null && (savedDraft === value || savedDraft.trim() === value.trim())) {
+            localStorage.removeItem(draftKey(segment.id));
+          }
+        } catch {
+          // Ignore storage cleanup errors
+        }
         setEditingSegmentId(null);
         setEditingSegmentText("");
       }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleApproveCurrentPage = async (page: TranslatedPage) => {
+    if (!activeProject || savingEdit) return;
+    const now = Date.now();
+    const pages = activeProject.pages.map((p) => {
+      if (p.pageNumber !== page.pageNumber) return p;
+      return {
+        ...p,
+        segments: p.segments.map((seg) =>
+          getDisplayTranslation(seg).trim() && seg.reviewStatus !== "approved"
+            ? { ...seg, reviewStatus: "approved" as const, reviewedAt: now }
+            : seg
+        ),
+      };
+    });
+    setSavingEdit(true);
+    try {
+      await onSaveProject({ ...activeProject, pages, updatedAt: now });
     } finally {
       setSavingEdit(false);
     }
@@ -1406,7 +1444,7 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
                       setMangaBatchPages((prev) => [
                         ...prev,
                         ...sorted.map((file, idx) => ({
-                          id: `mimg-${Date.now()}-${idx}`,
+                          id: `mimg-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
                           file,
                           previewUrl: URL.createObjectURL(file),
                         })),
@@ -1955,6 +1993,23 @@ export const DocumentWorkspace: React.FC<DocumentWorkspaceProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {currentPage &&
+                !currentPage.illustrationOnly &&
+                currentPage.status === "done" &&
+                currentPage.segments.some(
+                  (seg) => getDisplayTranslation(seg).trim() && seg.reviewStatus !== "approved"
+                ) && (
+                  <button
+                    type="button"
+                    disabled={isRunningThisProject || savingEdit}
+                    onClick={() => void handleApproveCurrentPage(currentPage)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>Aprovar página</span>
+                  </button>
+                )}
+
               {currentPage && !currentPage.illustrationOnly && currentPage.status === "done" && (
                 <button
                   type="button"

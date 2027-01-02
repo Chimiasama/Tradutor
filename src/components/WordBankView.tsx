@@ -1,3 +1,4 @@
+import { buildCsvBlob } from "../lib/csv";
 import { downloadFile } from "../lib/download";
 import React, { useMemo, useState } from "react";
 import { ArrowUpRight, Download, Plus, Search, Trash2 } from "lucide-react";
@@ -57,7 +58,7 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
   const [exportError, setExportError] = useState(false);
   const handleExportCsv = async () => {
     setExportError(false);
-    const header = ["Termo Original", "Tradução Confirmada", "Origem", "Destino", "Leitura", "Localizações", "Nota"];
+    const headers = ["Termo Original", "Tradução Confirmada", "Origem", "Destino", "Leitura", "Localizações", "Nota"];
     const rows = filtered.map((e) => {
       const locs = e.occurrences
         .map((o) => `${o.projectTitle} (Pág. ${o.pageNumber}, Parág. ${o.paragraphIndex}, Linhas ${o.lineRange})`)
@@ -70,12 +71,9 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
         e.readingOrPronunciation || "",
         locs,
         e.note || "",
-      ]
-        .map((cell) => `"${String(cell).replace(/"/g, '""')}"`)
-        .join(",");
+      ];
     });
-    const csv = [header.join(","), ...rows].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const blob = buildCsvBlob(headers, rows);
     try {
       await downloadFile(blob, "banco-de-palavras.csv");
     } catch {
@@ -284,11 +282,20 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
 
                   <td className="px-4 py-3 align-top">
                     {editingId === entry.id ? (
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <input
                           type="text"
                           value={editingValue}
                           onChange={(e) => setEditingValue(e.target.value)}
+                          onKeyDown={async (e) => {
+                            if (e.key === "Enter" && editingValue.trim()) {
+                              if (await onUpdateEntry(entry.id, editingValue.trim())) {
+                                setEditingId(null);
+                              }
+                            } else if (e.key === "Escape") {
+                              setEditingId(null);
+                            }
+                          }}
                           className="w-40 rounded border border-indigo-500 px-2 py-1 text-sm focus:outline-none"
                           autoFocus
                         />
@@ -302,6 +309,13 @@ export const WordBankView: React.FC<WordBankViewProps> = ({
                           className="rounded bg-indigo-600 px-2 py-1 text-xs font-medium text-white"
                         >
                           OK
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
+                        >
+                          Cancelar
                         </button>
                       </div>
                     ) : (

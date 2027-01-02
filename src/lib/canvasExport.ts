@@ -1,6 +1,25 @@
 import type { TranslatedSegment } from "../types/translation";
 
-function wrapCanvasText(
+export function measureImageDimensions(
+  src: string,
+  errorLabel = "Falha ao carregar imagem."
+): Promise<{ w: number; h: number }> {
+  return new Promise<{ w: number; h: number }>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const dims = { w: img.naturalWidth || img.width || 1000, h: img.naturalHeight || img.height || 1000 };
+      img.src = "";
+      resolve(dims);
+    };
+    img.onerror = () => {
+      img.src = "";
+      reject(new Error(errorLabel));
+    };
+    img.src = src;
+  });
+}
+
+export function wrapCanvasText(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number

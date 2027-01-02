@@ -1,3 +1,4 @@
+import { buildCsvBlob } from "../lib/csv";
 import { PageRegionPicker } from "./PageRegionPicker";
 import { downloadFile } from "../lib/download";
 import React, { useEffect, useMemo, useState } from "react";
@@ -335,7 +336,10 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
     if (!(await onSaveProject(updated, resolved))) return false;
 
     try {
-      if (localStorage.getItem(draftKey(segment.id)) === value) localStorage.removeItem(draftKey(segment.id));
+      const savedDraft = localStorage.getItem(draftKey(segment.id));
+      if (savedDraft !== null && (savedDraft === value || savedDraft.trim() === value.trim())) {
+        localStorage.removeItem(draftKey(segment.id));
+      }
     } catch {
       // The translation is already committed to IndexedDB.
     }
@@ -351,7 +355,7 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
 
     const pages = activeProject.pages.map((page) => {
       if (page.pageNumber !== segment.pageNumber) return page;
-      const paragraphIndex = Math.max(...page.segments.map((item) => item.paragraphIndex)) + 1;
+      const paragraphIndex = Math.max(0, ...page.segments.map((item) => item.paragraphIndex)) + 1;
       const part: TranslatedSegment = region.add
         ? { id: crypto.randomUUID(), pageNumber: page.pageNumber, paragraphIndex,
             lineRange: String(paragraphIndex), originalText: "", translatedText: "", keyTerms: [], regionType: "dialogue_bubble", box2d }
@@ -402,14 +406,13 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
   const handleExportGlossary = async (format: "csv" | "json") => {
     if (!activeProject || filteredGlossary.length === 0) return;
     setDownloadError(false);
-    let content = "";
-    let mime = "text/plain;charset=utf-8";
-
+    let blob: Blob;
     if (format === "json") {
-      content = JSON.stringify(filteredGlossary, null, 2);
-      mime = "application/json;charset=utf-8";
+      blob = new Blob([JSON.stringify(filteredGlossary, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
     } else {
-      const header = [
+      const headers = [
         "Termo Original",
         "Tradução",
         "Leitura",
@@ -435,15 +438,11 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
           g.uncertain ? "Sim" : "Não",
           coords,
           g.note || "",
-        ]
-          .map((v) => `"${String(v).replace(/"/g, '""')}"`)
-          .join(",");
+        ];
       });
-      content = [header.join(","), ...rows].join("\n");
-      mime = "text/csv;charset=utf-8";
+      blob = buildCsvBlob(headers, rows);
     }
 
-    const blob = new Blob([content], { type: mime });
     try {
       await downloadFile(blob, `${activeProject.title}-glossario.${format}`);
     } catch {
@@ -695,6 +694,47 @@ export const TranslationReviewWorkspace: React.FC<TranslationReviewWorkspaceProp
                   className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none"
                 />
               </div>
+
+              {filteredSegments.some(
+                ({ segment }) =>
+                  getEffectiveReviewStatus(segment) !== "approved" &&
+                  getDisplayTranslation(segment).trim().length > 0
+              ) && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!activeProject) return;
+                    const targets = filteredSegments.filter(
+                      ({ segment }) =>
+                        getEffectiveReviewStatus(segment) !== "approved" &&
+                        getDisplayTranslation(segment).trim().length > 0
+                    );
+                    if (targets.length === 0) return;
+                    const targetIds = new Set(targets.map((t) => t.segment.id));
+                    const now = Date.now();
+                    const pages = activeProject.pages.map((page) => ({
+                      ...page,
+                      segments: page.segments.map((seg) =>
+                        targetIds.has(seg.id)
+                          ? { ...seg, reviewStatus: "approved" as const, reviewedAt: now }
+                          : seg
+                      ),
+                    }));
+                    const resolved = projectFlags
+                      .filter((f) => f.status === "open" && targetIds.has(f.segmentId))
+                      .map((f): UncertaintyFlag => ({
+                        ...f,
+                        status: "resolved",
+                        resolvedAt: now,
+                      }));
+                    await onSaveProject({ ...activeProject, pages, updatedAt: now }, resolved);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 whitespace-nowrap"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>Aprovar visíveis</span>
+                </button>
+              )}
             </div>
           </div>
 

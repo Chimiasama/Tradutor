@@ -3,7 +3,11 @@ import { downloadFile, type DownloadResult } from "./download";
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import { jsPDF } from "jspdf";
 import JSZip from "jszip";
-import { renderTranslatedImageOverlay } from "./canvasExport";
+import {
+  measureImageDimensions,
+  renderTranslatedImageOverlay,
+  wrapCanvasText,
+} from "./canvasExport";
 import {
   fileToOptimizedJpegDataUrl,
   renderPdfPageToDataUrl,
@@ -35,25 +39,6 @@ function dataUrlToUint8Array(dataUrl: string): Uint8Array {
   return bytes;
 }
 
-async function measureImageDimensions(
-  src: string,
-  errorLabel: string
-): Promise<{ w: number; h: number }> {
-  return new Promise<{ w: number; h: number }>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const dims = { w: img.naturalWidth || 1240, h: img.naturalHeight || 1754 };
-      img.src = "";
-      resolve(dims);
-    };
-    img.onerror = () => {
-      img.src = "";
-      reject(new Error(errorLabel));
-    };
-    img.src = src;
-  });
-}
-
 async function getRawPageVisualDataUrl(
   page: TranslatedPage,
   source?: LoadedDocumentSource,
@@ -79,49 +64,6 @@ async function getRawPageVisualDataUrl(
 
   if (page.imageDataUrl) return page.imageDataUrl;
   return null;
-}
-
-function wrapTextForCanvas(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number
-): string[] {
-  const paragraphs = text.split("\n");
-  const allLines: string[] = [];
-
-  for (const para of paragraphs) {
-    if (!para.trim()) {
-      allLines.push("");
-      continue;
-    }
-    let currentLine = "";
-    const tokens = para.split(/(\s+)/);
-    for (const token of tokens) {
-      const test = currentLine + token;
-      if (ctx.measureText(test).width <= maxWidth) {
-        currentLine = test;
-      } else {
-        if (currentLine.trim()) allLines.push(currentLine.trimEnd());
-        if (ctx.measureText(token.trim()).width > maxWidth) {
-          let partial = "";
-          for (const ch of token.trimStart()) {
-            if (ctx.measureText(partial + ch).width > maxWidth && partial) {
-              allLines.push(partial);
-              partial = ch;
-            } else {
-              partial += ch;
-            }
-          }
-          currentLine = partial;
-        } else {
-          currentLine = token.trimStart();
-        }
-      }
-    }
-    if (currentLine.trim()) allLines.push(currentLine.trimEnd());
-  }
-
-  return allLines;
 }
 
 function renderTextPageToDataUrls(
@@ -179,7 +121,7 @@ function renderTextPageToDataUrls(
   for (const seg of page.segments) {
     const translated = getDisplayTranslation(seg);
     ctx.font = '400 27px "DM Sans", sans-serif';
-    const lines = wrapTextForCanvas(ctx, translated, MAX_TEXT_W);
+    const lines = wrapCanvasText(ctx, translated, MAX_TEXT_W);
     const lineHeight = 40;
 
     for (const line of lines) {
@@ -267,6 +209,16 @@ export async function exportTranslatedDocx(
   return downloadFile(blob, `${sanitizeFilename(project.title)}-traduzido.docx`);
 }
 
+function normalizeForPdfLatin1(text: string): string {
+  return text
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014\u2015]/g, "-")
+    .replace(/\u2026/g, "...")
+    .replace(/\u00A0/g, " ")
+    .replace(/\u2022/g, "-");
+}
+
 function appendSearchablePage(pdf: jsPDF, page: TranslatedPage): void {
   let y = 60;
   pdf.setFontSize(16);
@@ -276,7 +228,7 @@ function appendSearchablePage(pdf: jsPDF, page: TranslatedPage): void {
 
   for (const segment of page.segments) {
     const lines = pdf.splitTextToSize(
-      getDisplayTranslation(segment),
+      normalizeForPdfLatin1(getDisplayTranslation(segment)),
       pdf.internal.pageSize.getWidth() - 84
     ) as string[];
     for (const line of lines) {
@@ -292,7 +244,7 @@ function appendSearchablePage(pdf: jsPDF, page: TranslatedPage): void {
 }
 
 function isLatin1Safe(text: string): boolean {
-  return /^[\x09\x0A\x0D\x20-\x7E\xA0-\xFF]*$/.test(text);
+  return /^[\x09\x0A\x0D\x20-\x7E\xA0-\xFF]*$/.test(normalizeForPdfLatin1(text));
 }
 
 /**
@@ -307,7 +259,7 @@ function embedInvisibleOcrLayer(
   ptH: number
 ): void {
   for (const seg of segments) {
-    const text = getDisplayTranslation(seg).trim();
+    const text = normalizeForPdfLatin1(getDisplayTranslation(seg).trim());
     if (!text || !isLatin1Safe(text)) continue;
 
     if (seg.box2d && seg.box2d.length >= 4) {
